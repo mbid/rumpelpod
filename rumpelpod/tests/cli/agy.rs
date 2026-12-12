@@ -130,8 +130,8 @@ fn agy_status_guards_forks_and_preserves_history() {
     let version = run_agy(&repo, &daemon, &["--version"], None);
     assert!(version.contains("1.5.30"), "{version}");
 
-    // Hold each hook after it has notified rumpel. Cached inference is
-    // otherwise too fast to reliably observe either transition.
+    // Simulate a mounted configuration with its own hooks. The gates keep
+    // cached inference from completing before we observe each transition.
     let shell = |script: &str| {
         pod_command(&repo, &daemon)
             .args(["exec", "test", "--", "sh", "-ec", script])
@@ -140,7 +140,14 @@ fn agy_status_guards_forks_and_preserves_history() {
     };
     shell(indoc! {r#"
         mkfifo /tmp/hook-release
-        sed -i 's|rumpel agy-hook|rumpel agy-hook; timeout 15 cat /tmp/hook-release >/dev/null|g' "$HOME/.gemini/config/hooks.json"
+        cat > "$HOME/.gemini/config/hooks.json" <<'EOF'
+        {
+          "test": {
+            "PreInvocation": [{"type":"command","command":"timeout 15 cat /tmp/hook-release >/dev/null"}],
+            "Stop": [{"type":"command","command":"timeout 15 cat /tmp/hook-release >/dev/null"}]
+          }
+        }
+        EOF
     "#});
     let wait = |expected: Option<&str>| {
         let deadline = Instant::now() + Duration::from_secs(10);

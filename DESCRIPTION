@@ -6,11 +6,12 @@ the Linux release and verify Google's checksums so creating a pod
 does not depend on a matching host installation. Keep the CLI across
 pod recreation even before the user signs in.
 
-Track activity through Antigravity hooks so busy pods stay connected
-and fork confirmation covers work in progress. Use the same event
-subscription for the initial state and updates to avoid missing turns
-on reconnect. Preserve conversation databases across forks and
-recreation without cloning machine identity.
+Register Antigravity hooks after mounting the workspace so existing
+configuration survives and busy pods stay connected. Include active
+turns in fork confirmation. Use the same event subscription for the
+initial state and updates to avoid missing turns on reconnect.
+Preserve conversation databases across forks and recreation
+without cloning machine identity.
 
 Replay a Gemini response through the test cache so the real CLI and
 its hooks can be exercised without credentials or per-run API charges.

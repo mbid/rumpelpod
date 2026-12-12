@@ -1,10 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::fs;
-use std::path::Path;
-
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use crate::cli::AgyCommand;
 use crate::daemon::{self, protocol::ClientContext};
@@ -52,28 +49,5 @@ pub fn agy(cmd: &AgyCommand) -> Result<()> {
         AttachOutcome::Detached => eprintln!("[detached from session]"),
         AttachOutcome::SessionEnded => {}
     }
-    Ok(())
-}
-
-/// An existing pod can acquire agy after its image was prepared.
-pub(crate) fn write_hooks(home: &Path) -> Result<()> {
-    let dir = home.join(".gemini/config");
-    fs::create_dir_all(&dir)?;
-    let path = dir.join("hooks.json");
-    let mut hooks = match fs::read(&path) {
-        Ok(data) => serde_json::from_slice::<serde_json::Value>(&data)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(error) => return Err(error.into()),
-    };
-    let hook =
-        serde_json::json!({"type": "command", "command": "/opt/rumpelpod/bin/rumpel agy-hook"});
-    hooks
-        .as_object_mut()
-        .context("expected an object in Antigravity hooks.json")?
-        .insert(
-            "rumpelpod".to_string(),
-            serde_json::json!({"PreInvocation": [hook], "Stop": [hook]}),
-        );
-    fs::write(&path, serde_json::to_vec_pretty(&hooks)?)?;
     Ok(())
 }

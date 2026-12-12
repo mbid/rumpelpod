@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashSet;
+use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -84,6 +85,32 @@ pub(super) async fn state_handler(
     state.agy.update(id, event);
 }
 
+// A devcontainer mount can hide files installed during image preparation.
+// Merge only the rumpelpod group and leave an up-to-date file untouched.
+fn ensure_hooks(home: &Path) -> Result<()> {
+    let dir = home.join(".gemini/config");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("hooks.json");
+    let mut hooks = match fs::read(&path) {
+        Ok(data) => serde_json::from_slice::<serde_json::Value>(&data)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(error) => return Err(error.into()),
+    };
+    let hook =
+        serde_json::json!({"type": "command", "command": "/opt/rumpelpod/bin/rumpel agy-hook"});
+    let group = serde_json::json!({"PreInvocation": [hook], "Stop": [hook]});
+    let hooks = hooks
+        .as_object_mut()
+        .context("expected an object in Antigravity hooks.json")?;
+    if hooks.get("rumpelpod") != Some(&group) {
+        hooks.insert("rumpelpod".to_owned(), group);
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer_pretty(&mut file, hooks)?;
+        file.persist(path)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn session_handler(
     ws: WebSocketUpgrade,
     State(state): State<PodServerState>,
@@ -101,12 +128,12 @@ pub(super) async fn session_handler(
                 let bin = if bin.try_exists()? {
                     bin.to_owned()
                 } else {
-                    let path = crate::which("agy").context(
+                    crate::which("agy").context(
                         "Antigravity CLI is missing from this pod. Install agy in the pod or create a new pod with rumpel agy.",
-                    )?;
-                    crate::agy::write_hooks(&super::server::server_home()?)?;
-                    path
+                    )?
                 };
+                ensure_hooks(&super::server::server_home()?)
+                    .context("configuring Antigravity hooks in ~/.gemini/config/hooks.json")?;
                 let mut cmd = vec![bin.to_string_lossy().into_owned()];
                 cmd.extend(args);
                 let id = rand::random::<u64>();
