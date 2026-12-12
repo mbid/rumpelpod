@@ -53,10 +53,6 @@ pub fn setup_controlled_home(home: &TestHome) {
     .expect("write config.toml");
 }
 
-/// Set up everything needed before running a codex command.
-///
-/// Uses `start_with_local_llm_clis` so the daemon can detect the codex
-/// binary on the local machine and install it via prepare-image.
 pub fn setup_codex_test_repo() -> (TestHome, TestRepo, ExecutorResources, TestDaemon) {
     let repo = TestRepo::new();
 
@@ -65,7 +61,10 @@ pub fn setup_codex_test_repo() -> (TestHome, TestRepo, ExecutorResources, TestDa
     let home = TestHome::new();
     setup_controlled_home(&home);
     let executor = ExecutorResources::setup(&home);
-    let daemon = TestDaemon::start_with_local_llm_clis(&home);
+    // Cold images must reach the TUI within the startup deadline. Avoid
+    // spending that budget downloading other installed agents.
+    home.link_local_bin("codex");
+    let daemon = TestDaemon::start(&home);
     std::fs::write(repo.path().join(".rumpelpod.json"), &executor.json)
         .expect("write .rumpelpod.json");
     (home, repo, executor, daemon)

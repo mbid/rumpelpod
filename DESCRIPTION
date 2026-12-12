@@ -15,3 +15,5 @@ without cloning machine identity.
 
 Replay a Gemini response through the test cache so the real CLI and
 its hooks can be exercised without credentials or per-run API charges.
+Keep unrelated agent downloads out of Codex startup tests so a cold
+image can reach the prompt within the existing deadline.
