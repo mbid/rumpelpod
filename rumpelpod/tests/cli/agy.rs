@@ -198,3 +198,16 @@ fn agy_status_guards_forks_and_preserves_history() {
     let listing = String::from_utf8(listing).unwrap();
     assert!(listing.contains("capital of France"), "{listing}");
 }
+
+#[test]
+fn agy_recreate_before_sign_in() {
+    let (_home, repo, _executor, daemon) = setup();
+    let version = run_agy(&repo, &daemon, &["--version"], None);
+    assert!(version.contains("1.5.30"), "{version}");
+    pod_command(&repo, &daemon)
+        .args(["recreate", "test"])
+        .success()
+        .unwrap();
+    let version = run_agy(&repo, &daemon, &["--version"], None);
+    assert!(version.contains("1.5.30"), "{version}");
+}

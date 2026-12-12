@@ -101,7 +101,11 @@ pub(super) async fn session_handler(
                 let bin = if bin.try_exists()? {
                     bin.to_owned()
                 } else {
-                    crate::which("agy").context("Antigravity CLI is missing from this pod. Install agy in the pod or create a new pod with rumpel agy.")?
+                    let path = crate::which("agy").context(
+                        "Antigravity CLI is missing from this pod. Install agy in the pod or create a new pod with rumpel agy.",
+                    )?;
+                    crate::agy::write_hooks(&super::server::server_home()?)?;
+                    path
                 };
                 let mut cmd = vec![bin.to_string_lossy().into_owned()];
                 cmd.extend(args);

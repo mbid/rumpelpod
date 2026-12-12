@@ -1152,10 +1152,15 @@ impl PodConnectionRegistry {
     }
 }
 
+#[derive(serde::Deserialize)]
 pub(super) struct GreetingState {
+    #[serde(skip)]
     pub(super) http_version: reqwest::Version,
+    #[serde(rename = "claude_state")]
     pub(super) claude: Option<ClaudeState>,
+    #[serde(rename = "codex_state")]
     pub(super) codex: Option<CodexState>,
+    #[serde(rename = "agy_state")]
     pub(super) agy: Option<AgyState>,
 }
 
@@ -1246,46 +1251,15 @@ async fn connect_pod_events_with_timeout(
                 .await
                 .context("reading state separator")?;
 
-            let greeting = parse_greeting_state(&data_line, http_version);
+            let data = data_line
+                .trim()
+                .strip_prefix("data: ")
+                .context("malformed pod state event")?;
+            let mut greeting: GreetingState =
+                serde_json::from_str(data).context("parsing pod state event")?;
+            greeting.http_version = http_version;
             return Ok((Box::pin(reader), greeting));
         }
-    }
-}
-
-fn parse_greeting_state(data_line: &str, http_version: reqwest::Version) -> GreetingState {
-    let Some(json_str) = data_line.trim().strip_prefix("data: ") else {
-        return GreetingState {
-            http_version,
-            claude: None,
-            agy: None,
-            codex: None,
-        };
-    };
-    let Ok(obj) = serde_json::from_str::<serde_json::Value>(json_str) else {
-        return GreetingState {
-            http_version,
-            claude: None,
-            agy: None,
-            codex: None,
-        };
-    };
-    let claude = obj
-        .get("claude_state")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .flatten();
-    let codex = obj
-        .get("codex_state")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .flatten();
-    let agy = obj
-        .get("agy_state")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .flatten();
-    GreetingState {
-        http_version,
-        agy,
-        claude,
-        codex,
     }
 }
 

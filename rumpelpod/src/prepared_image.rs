@@ -1278,11 +1278,22 @@ pub fn run_prepare_image(cmd: &PrepareImageCommand) -> Result<()> {
 
     if cmd.install_agy {
         install_agy_cli()?;
-        install_agy_hooks(&cmd.user)?;
+    }
+    let has_agy = cmd.install_agy || crate::which("agy").is_some();
+    if has_agy {
+        let pw = crate::switch_user::resolve_user(&cmd.user)?;
+        crate::agy::write_hooks(&pw.dir)?;
+        for entry in [".gemini", ".gemini/config", ".gemini/config/hooks.json"] {
+            std::os::unix::fs::chown(
+                pw.dir.join(entry),
+                Some(pw.uid.as_raw()),
+                Some(pw.gid.as_raw()),
+            )?;
+        }
     }
 
     if cmd.inject_system_prompt {
-        if cmd.install_agy {
+        if has_agy {
             write_global_instructions(
                 &cmd.user,
                 ".gemini",
@@ -1943,32 +1954,6 @@ fn install_node_standalone() -> Result<PathBuf> {
 // Google release URLs include a build ID that agy --version omits. Pin
 // the build and its platform checksums together from the updater manifests.
 const AGY_BUILD: &str = "1.5.30-6546581994995712";
-
-fn install_agy_hooks(user: &str) -> Result<()> {
-    let pw = crate::switch_user::resolve_user(user)?;
-    let dir = pw.dir.join(".gemini/config");
-    fs::create_dir_all(&dir)?;
-    let path = dir.join("hooks.json");
-    let mut hooks = match fs::read(&path) {
-        Ok(data) => serde_json::from_slice::<serde_json::Value>(&data)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(error) => return Err(error.into()),
-    };
-    let hook =
-        serde_json::json!({"type": "command", "command": "/opt/rumpelpod/bin/rumpel agy-hook"});
-    hooks
-        .as_object_mut()
-        .context("expected an object in Antigravity hooks.json")?
-        .insert(
-            "rumpelpod".to_string(),
-            serde_json::json!({"PreInvocation": [hook], "Stop": [hook]}),
-        );
-    fs::write(&path, serde_json::to_vec_pretty(&hooks)?)?;
-    for entry in [pw.dir.join(".gemini"), dir, path] {
-        std::os::unix::fs::chown(entry, Some(pw.uid.as_raw()), Some(pw.gid.as_raw()))?;
-    }
-    Ok(())
-}
 
 fn install_agy_cli() -> Result<()> {
     let arch = std::env::consts::ARCH;
