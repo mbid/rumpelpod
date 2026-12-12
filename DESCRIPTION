@@ -5,8 +5,9 @@ can use a Google subscription without a separate browser login or API
 key. Leave subsequent refreshes and logout to the pod. Exclude
 credentials from forks so each pod starts with its own client login.
 Follow the CLI's session marker to select the active Google account
-when both legacy and unified records exist. Keep sign-in and activity
-hooks in the pod account's home.
+when both legacy and unified records exist. Recover from an interrupted
+import without activating an unrelated account. Keep sign-in and
+activity hooks in the pod account's home.
 
 Keep the agent running across disconnects in a pod terminal. Pin
 the Linux release and verify Google's checksums so creating a pod

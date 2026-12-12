@@ -15,13 +15,13 @@ use tokio::sync::watch;
 
 use super::server::PodServerState;
 use super::types::{AgyCredentials, AgyEvent, AgyHook, AgyState};
-use crate::agy::{TOKEN_FILE, UNIFIED_SESSION, UNIFIED_TOKEN};
+use crate::agy::{active_token, TOKEN_FILE, UNIFIED_SESSION, UNIFIED_TOKEN};
 use crate::pty_session::{serve_ws_session_with_params, SessionSpec, SessionWatch};
 
 const CREDENTIALS_INITIALIZED: &str = ".rumpelpod-agy-credentials-initialized";
 
 fn has_login(home: &Path) -> Result<bool> {
-    Ok(home.join(TOKEN_FILE).try_exists()? || home.join(UNIFIED_TOKEN).try_exists()?)
+    Ok(home.join(active_token(home)?).try_exists()?)
 }
 
 struct Session {
@@ -71,19 +71,27 @@ impl Activity {
         // or agy itself is signing in at the same time.
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer(&mut file, record)?;
-        // Without this empty marker agy ignores the unified login. Create
-        // it before publishing the token so an interrupted copy can retry.
-        if matches!(credentials, AgyCredentials::Unified(_)) {
-            let marker = home.join(UNIFIED_SESSION);
-            if !marker.try_exists()? {
-                tempfile::NamedTempFile::new_in(dir)?.persist_noclobber(marker)?;
-            }
+        // Never activate a leftover token from a different account. An
+        // interrupted import can leave the selector without its token.
+        if path.try_exists()? {
+            return Err(anyhow::anyhow!(
+                "conflicting Antigravity credentials in pod"
+            ));
         }
-        if let Err(error) = file.persist_noclobber(path) {
-            if error.error.kind() != ErrorKind::AlreadyExists {
-                return Err(error.into());
+        let marker = home.join(UNIFIED_SESSION);
+        match credentials {
+            AgyCredentials::Unified(_) => {
+                if !marker.try_exists()? {
+                    tempfile::NamedTempFile::new_in(dir)?.persist_noclobber(marker)?;
+                }
             }
+            AgyCredentials::Legacy(_) => match fs::remove_file(marker) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            },
         }
+        file.persist_noclobber(path)?;
         Ok(true)
     }
 

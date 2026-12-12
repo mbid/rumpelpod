@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::io::ErrorKind;
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -86,17 +87,21 @@ pub fn agy(cmd: &AgyCommand) -> Result<()> {
     Ok(())
 }
 
+// agy selects the active account by the session marker. Both files
+// can exist at once and may belong to different accounts.
+pub(crate) fn active_token(home: &Path) -> Result<&'static str> {
+    if home.join(UNIFIED_SESSION).try_exists()? {
+        Ok(UNIFIED_TOKEN)
+    } else {
+        Ok(TOKEN_FILE)
+    }
+}
+
 // Only copy the OAuth record. A Gemini API key or a host provider override
 // can change the billing account for model requests.
 fn host_credentials() -> Result<Option<AgyCredentials>> {
     let home = dirs::home_dir().context("could not determine home directory")?;
-    // agy selects the active account by the session marker. Both files
-    // can exist at once and may belong to different accounts.
-    let unified = home
-        .join(UNIFIED_SESSION)
-        .try_exists()
-        .context("checking host Antigravity sign-in")?;
-    let path = if unified { UNIFIED_TOKEN } else { TOKEN_FILE };
+    let path = active_token(&home).context("checking host Antigravity sign-in")?;
     let data = match std::fs::read(home.join(path)) {
         Ok(data) => data,
         Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -111,7 +116,7 @@ fn host_credentials() -> Result<Option<AgyCredentials>> {
         Err(error) => return Err(error).context("reading host Antigravity credentials"),
     };
     let record = parse_credentials(&data)?;
-    Ok(Some(if unified {
+    Ok(Some(if path == UNIFIED_TOKEN {
         AgyCredentials::Unified(record)
     } else {
         AgyCredentials::Legacy(record)

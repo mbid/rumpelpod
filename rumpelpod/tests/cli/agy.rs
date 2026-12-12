@@ -248,6 +248,24 @@ const TEST_LOGIN: &str = indoc! {r#"
 #[test]
 fn agy_imports_host_login_once() {
     let (home, repo, _executor, daemon) = setup();
+    // Simulate an interrupted unified import. A subsequent legacy login
+    // must not be hidden by the leftover selector.
+    let version = run_agy(&repo, &daemon, &["--version"], None);
+    assert!(version.contains("1.5.30"), "{version}");
+    pod_command(&repo, &daemon)
+        .args([
+            "exec",
+            "test",
+            "--",
+            "sh",
+            "-ec",
+            indoc! {r#"
+            mkdir -p "$HOME/.gemini/antigravity-cli"
+            touch "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session"
+        "#},
+        ])
+        .success()
+        .unwrap();
     let dir = home.path().join(".gemini/antigravity-cli");
     fs::create_dir_all(&dir).unwrap();
     let token = dir.join("antigravity-oauth-token");
