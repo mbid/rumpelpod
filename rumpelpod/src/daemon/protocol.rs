@@ -36,7 +36,7 @@ use crate::daemon::reconnect::ReconnectEvent;
 pub use crate::devcontainer::{OnAutoForward, PortProtocol};
 use crate::git::GitIdentity;
 use crate::image::OutputLine;
-use crate::pod::types::{ClaudeState, CodexState};
+use crate::pod::types::{AgyState, ClaudeState, CodexState};
 use crate::review::ReviewPlan;
 
 /// Opaque wrapper for docker image names.
@@ -183,6 +183,7 @@ pub struct PodInfo {
     pub claude_state: Option<ClaudeState>,
     /// Current Codex session state, if known.
     pub codex_state: Option<CodexState>,
+    pub agy_state: Option<AgyState>,
 }
 
 /// State invalidations streamed by the daemon to long-lived UI clients.
@@ -252,6 +253,8 @@ pub struct PodLaunchParams {
     /// Absolute path to the Grok CLI binary on the local machine,
     /// resolved by the client for the same reason as `claude_cli_path`.
     pub grok_cli_path: Option<PathBuf>,
+    #[serde(default)]
+    pub install_agy: bool,
     /// Write a rumpelpod environment description into each installed
     /// agent's system-prompt location in the prepared image.
     pub inject_system_prompt: bool,

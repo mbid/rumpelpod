@@ -1,0 +1,13 @@
+Run Google Antigravity in persistent pod terminals
+
+Keep Antigravity's native Google sign-in and agent loop inside the
+workspace so a user can disconnect without interrupting a turn. Pin
+the Linux release and verify Google's checksums so creating a pod
+does not depend on a matching host installation.
+
+Track activity through Antigravity hooks so busy pods stay connected
+and fork confirmation covers work in progress. Preserve conversation
+databases across forks and recreation without cloning machine identity.
+
+Replay a Gemini response through the test cache so the real CLI and
+its hooks can be exercised without credentials or per-run API charges.

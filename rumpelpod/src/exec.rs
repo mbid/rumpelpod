@@ -73,6 +73,7 @@ pub(crate) fn exec(command: &ExecCommand) -> Result<u8> {
                     &command.name,
                     host,
                     command.container_config.devcontainer.clone(),
+                    false,
                     |line| match line {
                         // Startup hooks must not contaminate the program's stdout.
                         OutputLine::Stdout(line) | OutputLine::Stderr(line) => eprintln!("{line}"),

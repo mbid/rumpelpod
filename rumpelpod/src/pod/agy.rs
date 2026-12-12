@@ -1,0 +1,151 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result};
+use axum::extract::{State, WebSocketUpgrade};
+use axum::response::Response;
+use axum::Json;
+use tokio::sync::watch;
+
+use super::server::PodServerState;
+use super::types::{AgyEvent, AgyHook, AgyState};
+use crate::pty_session::{serve_ws_session_with_params, SessionSpec, SessionWatch};
+
+struct Session {
+    id: u64,
+    busy: HashSet<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct Activity {
+    current: Arc<Mutex<Option<Session>>>,
+    pub state: watch::Sender<Option<AgyState>>,
+}
+
+impl Activity {
+    pub fn new() -> Self {
+        Self {
+            current: Arc::new(Mutex::new(None)),
+            state: watch::Sender::new(None),
+        }
+    }
+
+    fn started(self, id: u64, mut watch: SessionWatch) {
+        {
+            let mut current = self.current.lock().unwrap();
+            *current = Some(Session {
+                id,
+                busy: HashSet::new(),
+            });
+            self.state.send_replace(Some(AgyState::Idle));
+        }
+        // Stop is a turn hook. The PTY is authoritative for process exit,
+        // including crashes and a replacement racing the old child's exit.
+        tokio::spawn(async move {
+            while watch.changed().await {}
+            let mut current = self.current.lock().unwrap();
+            if current.as_ref().is_some_and(|s| s.id == id) {
+                *current = None;
+                self.state.send_replace(None);
+            }
+        });
+    }
+
+    fn update(&self, id: u64, event: AgyHook) {
+        let mut current = self.current.lock().unwrap();
+        let Some(session) = current.as_mut().filter(|s| s.id == id) else {
+            return;
+        };
+        match event.hook_event_name {
+            AgyEvent::PreInvocation => {
+                session.busy.insert(event.conversation_id);
+            }
+            AgyEvent::Stop => {
+                session.busy.remove(&event.conversation_id);
+            }
+        }
+        let status = if session.busy.is_empty() {
+            AgyState::Idle
+        } else {
+            AgyState::Processing
+        };
+        self.state.send_replace(Some(status));
+    }
+}
+
+pub(super) async fn state_handler(
+    State(state): State<PodServerState>,
+    Json((id, event)): Json<(u64, AgyHook)>,
+) {
+    state.agy.update(id, event);
+}
+
+pub(super) async fn session_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<PodServerState>,
+) -> Response {
+    let workdir = state.repo_path.lock().await.clone();
+    ws.on_upgrade(move |socket| {
+        serve_ws_session_with_params(
+            socket,
+            state.pty_sessions,
+            "agy".to_string(),
+            false,
+            |_| {},
+            move |args| {
+                let bin = Path::new(crate::agy::CONTAINER_BIN);
+                let bin = if bin.try_exists()? {
+                    bin.to_owned()
+                } else {
+                    crate::which("agy").context("Antigravity CLI is missing from this pod. Install agy in the pod or create a new pod with rumpel agy.")?
+                };
+                let mut cmd = vec![bin.to_string_lossy().into_owned()];
+                cmd.extend(args);
+                let id = rand::random::<u64>();
+                Ok(Some(SessionSpec {
+                    name: "agy".to_string(),
+                    cmd,
+                    workdir: Some(workdir.context("Antigravity workspace is not configured")?),
+                    env: vec![format!("RUMPELPOD_AGY_SESSION={id}")],
+                    on_spawn: Some(Box::new(move |watch| state.agy.started(id, watch))),
+                }))
+            },
+        )
+    })
+}
+
+pub(super) fn archive_path<W: std::io::Write>(
+    archive: &mut tar::Builder<W>,
+    home: &Path,
+    rel: &Path,
+) -> Result<()> {
+    let path = home.join(rel);
+    if rel == Path::new(".gemini/antigravity-cli/conversations") {
+        // The CLI stores one SQLite database per conversation. Exclude
+        // transient locks, shared memory and WAL files from the archive.
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file()
+                && entry.path().extension().is_some_and(|ext| ext == "db")
+            {
+                super::server::archive_database(
+                    archive,
+                    home,
+                    &rel.join(entry.file_name()),
+                    "Antigravity",
+                )?;
+            }
+        }
+    } else if rel.extension().is_some_and(|ext| ext == "db") {
+        super::server::archive_database(archive, home, rel, "Antigravity")?;
+    } else if path.is_dir() {
+        archive.append_dir_all(rel, path)?;
+    } else {
+        archive.append_path_with_name(path, rel)?;
+    }
+    Ok(())
+}

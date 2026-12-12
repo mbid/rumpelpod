@@ -3,6 +3,8 @@
 
 #[path = "cli/agent_status.rs"]
 mod agent_status;
+#[path = "cli/agy.rs"]
+mod agy;
 #[path = "cli/checkout_identity.rs"]
 mod checkout_identity;
 #[path = "cli/claude/mod.rs"]

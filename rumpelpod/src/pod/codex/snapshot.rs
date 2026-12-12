@@ -7,10 +7,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
-use rusqlite::{backup::Backup, Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags};
 use walkdir::WalkDir;
 
 // Keep transfer provenance inside the opaque archive so the host needs no
@@ -55,18 +54,7 @@ pub(in crate::pod) fn archive<W: Write>(
         let entry = entry.context("walking Codex state")?;
         let rel = entry.path().strip_prefix(home)?;
         if entry.depth() == 1 && entry.path().extension().is_some_and(|ext| ext == "sqlite") {
-            // Copying a live DB and its WAL separately races with checkpoints.
-            // SQLite's backup includes committed WAL rows in one coherent DB.
-            let snapshot = tempfile::NamedTempFile::new().context("staging Codex database")?;
-            let source =
-                Connection::open_with_flags(entry.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
-                    .context("opening Codex database for snapshot")?;
-            let mut destination = Connection::open(snapshot.path())?;
-            Backup::new(&source, &mut destination)?
-                .run_to_completion(128, Duration::from_millis(10), None)
-                .context("snapshotting Codex database")?;
-            drop(destination);
-            archive.append_path_with_name(snapshot.path(), rel)?;
+            crate::pod::server::archive_database(archive, home, rel, "Codex")?;
             continue;
         }
         if entry.file_type().is_file() {

@@ -49,8 +49,7 @@ struct ProviderConfig {
 
 /// How to inject the API key into the forwarded request.
 enum AuthStyle {
-    /// Anthropic: `x-api-key: <key>` header.
-    XApiKey,
+    ApiKey(&'static str),
     /// OpenAI: `Authorization: Bearer <key>` header.
     BearerToken,
 }
@@ -64,7 +63,18 @@ fn provider_config(provider: &str) -> Option<(ProviderConfig, AuthStyle)> {
                 api_key_env: "ANTHROPIC_API_KEY",
                 cache_fields: &["model", "messages", "stream"],
             },
-            AuthStyle::XApiKey,
+            AuthStyle::ApiKey("x-api-key"),
+        )),
+        "gemini" => Some((
+            ProviderConfig {
+                cache_subdir: "agy",
+                upstream_base: "https://generativelanguage.googleapis.com",
+                api_key_env: "GEMINI_API_KEY",
+                // The model and streaming mode are in the URL. The system
+                // instruction contains workspace paths and session IDs.
+                cache_fields: &["contents", "generationConfig"],
+            },
+            AuthStyle::ApiKey("x-goog-api-key"),
         )),
         "openai" => Some((
             ProviderConfig {
@@ -309,7 +319,14 @@ fn compute_cache_key(
     hasher.update(b"\n");
     hasher.update(path_and_query.as_bytes());
     hasher.update(b"\n");
-    hasher.update(&cache_fields);
+    if provider == "gemini" {
+        // agy adds a fresh RFC 3339 clock reading to each user turn.
+        static CLOCK: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"The current local time is: [0-9T:+.Z-]+").unwrap());
+        hasher.update(CLOCK.replace_all(&cache_fields, &b"<clock>"[..]));
+    } else {
+        hasher.update(&cache_fields);
+    }
     hex::encode(hasher.finalize())
 }
 
@@ -401,6 +418,7 @@ fn should_forward_request_header(name: &str, is_upgrade: bool) -> bool {
         || name == "transfer-encoding"
         || name == "authorization"
         || name == "x-api-key"
+        || name == "x-goog-api-key"
     {
         return false;
     }
@@ -549,8 +567,8 @@ pub async fn handle_llm_cache_proxy(
         }
 
         match auth_style {
-            AuthStyle::XApiKey => {
-                request = request.header("x-api-key", &real_api_key);
+            AuthStyle::ApiKey(header) => {
+                request = request.header(header, &real_api_key);
             }
             AuthStyle::BearerToken => {
                 request = request.header("authorization", format!("Bearer {real_api_key}"));
@@ -582,6 +600,10 @@ pub async fn handle_llm_cache_proxy(
             path: path_and_query.clone(),
             headers: resp_headers,
         };
+        // A rejected recording key or exhausted quota must not poison replay.
+        if provider == "gemini" && !(200..300).contains(&status) {
+            return build_response(&meta, response_body.to_vec());
+        }
         cache_put(&cache_dir, &cache_key, &meta, &response_body, &body_bytes);
 
         eprintln!("llm-cache-proxy[{provider}]: cached response {status} {cache_key}");

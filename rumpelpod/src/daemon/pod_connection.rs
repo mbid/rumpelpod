@@ -30,7 +30,7 @@ use crate::daemon::protocol::{DaemonEvent, PodName};
 use crate::daemon::reconnect::ReconnectEvent;
 use crate::daemon::{CodexProxyEndpoint, CodexProxyHandle};
 use crate::pod::client::PodClient;
-use crate::pod::types::{ClaudeState, CodexState};
+use crate::pod::types::{AgyState, ClaudeState, CodexState};
 use crate::ssh_agent::ManagedSshAgent;
 
 const POD_REPAIR_INITIAL_DELAY: Duration = Duration::from_secs(1);
@@ -227,6 +227,7 @@ pub struct PodConnection {
     tx: broadcast::Sender<ReconnectEvent>,
     claude_state: Arc<Mutex<Option<ClaudeState>>>,
     codex_state: Arc<Mutex<Option<CodexState>>>,
+    agy_state: Arc<Mutex<Option<AgyState>>>,
     resources: Mutex<PodConnectionResources>,
     /// Reconnect and recreation preserve the connection, so the agent stays here.
     managed_ssh_agent: Mutex<Option<ManagedSshAgent>>,
@@ -268,6 +269,7 @@ impl PodConnection {
             tx,
             claude_state: Arc::new(Mutex::new(None)),
             codex_state: Arc::new(Mutex::new(None)),
+            agy_state: Arc::new(Mutex::new(None)),
             resources: Mutex::new(PodConnectionResources::new()),
             managed_ssh_agent: Mutex::new(managed_ssh_agent),
             ssh_agent_setup: tokio::sync::Mutex::new(()),
@@ -395,8 +397,9 @@ impl PodConnection {
             return false;
         }
         update();
-        let processing =
-            claude_is_processing(self.claude_state()) || codex_is_processing(self.codex_state());
+        let processing = claude_is_processing(self.claude_state())
+            || codex_is_processing(self.codex_state())
+            || self.agy_state() == Some(AgyState::Processing);
         let previous = self
             .last_agent_processing
             .swap(processing, Ordering::SeqCst);
@@ -467,6 +470,10 @@ impl PodConnection {
 
     pub fn codex_state(&self) -> Option<CodexState> {
         *self.codex_state.lock().unwrap()
+    }
+
+    pub fn agy_state(&self) -> Option<AgyState> {
+        *self.agy_state.lock().unwrap()
     }
 
     pub fn endpoint(&self) -> Option<PodEndpoint> {
@@ -789,6 +796,7 @@ impl PodConnection {
             *self.event_http_version.lock().unwrap() = Some(greeting.http_version);
             *self.claude_state.lock().unwrap() = greeting.claude;
             *self.codex_state.lock().unwrap() = greeting.codex;
+            *self.agy_state.lock().unwrap() = greeting.agy;
             self.set_status(PodConnectionStatus::Connected);
         })
     }
@@ -802,6 +810,12 @@ impl PodConnection {
     pub(super) fn set_codex_state_at_epoch(&self, state: Option<CodexState>, epoch: u64) {
         self.update_agent_activity(Some(epoch), || {
             *self.codex_state.lock().unwrap() = state;
+        });
+    }
+
+    pub(super) fn set_agy_state_at_epoch(&self, state: Option<AgyState>, epoch: u64) {
+        self.update_agent_activity(Some(epoch), || {
+            *self.agy_state.lock().unwrap() = state;
         });
     }
 
@@ -963,6 +977,7 @@ impl PodConnection {
         self.update_agent_activity_locked(None, || {
             *self.claude_state.lock().unwrap() = None;
             *self.codex_state.lock().unwrap() = None;
+            *self.agy_state.lock().unwrap() = None;
         });
         self.connection_requested.store(false, Ordering::SeqCst);
         self.set_status(PodConnectionStatus::Stopped);
@@ -979,6 +994,7 @@ impl PodConnection {
         resources.codex_proxy = None;
         *self.claude_state.lock().unwrap() = None;
         *self.codex_state.lock().unwrap() = None;
+        *self.agy_state.lock().unwrap() = None;
     }
 
     pub fn drop_all(&self) {
@@ -1107,6 +1123,11 @@ impl PodConnectionRegistry {
             .and_then(|connection| connection.codex_state())
     }
 
+    pub fn agy_state(&self, repo_path: &Path, pod_name: &str) -> Option<AgyState> {
+        self.get(repo_path, pod_name)
+            .and_then(|connection| connection.agy_state())
+    }
+
     pub fn status(&self, repo_path: &Path, pod_name: &str) -> Option<PodConnectionStatus> {
         self.get(repo_path, pod_name)
             .map(|connection| connection.status())
@@ -1135,6 +1156,7 @@ pub(super) struct GreetingState {
     pub(super) http_version: reqwest::Version,
     pub(super) claude: Option<ClaudeState>,
     pub(super) codex: Option<CodexState>,
+    pub(super) agy: Option<AgyState>,
 }
 
 pub(super) type PodEventReader = Pin<Box<dyn AsyncBufRead + Send>>;
@@ -1235,6 +1257,7 @@ fn parse_greeting_state(data_line: &str, http_version: reqwest::Version) -> Gree
         return GreetingState {
             http_version,
             claude: None,
+            agy: None,
             codex: None,
         };
     };
@@ -1242,6 +1265,7 @@ fn parse_greeting_state(data_line: &str, http_version: reqwest::Version) -> Gree
         return GreetingState {
             http_version,
             claude: None,
+            agy: None,
             codex: None,
         };
     };
@@ -1253,8 +1277,13 @@ fn parse_greeting_state(data_line: &str, http_version: reqwest::Version) -> Gree
         .get("codex_state")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .flatten();
+    let agy = obj
+        .get("agy_state")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .flatten();
     GreetingState {
         http_version,
+        agy,
         claude,
         codex,
     }
@@ -1353,11 +1382,16 @@ mod tests {
             pod.set_codex_state(Some(state));
             assert_eq!(pod.wants_reconnect(), expected, "{state:?}");
         }
+        pod.set_agy_state_at_epoch(Some(AgyState::Processing), pod.pod_repair_epoch());
+        assert!(pod.wants_reconnect());
+        pod.set_agy_state_at_epoch(Some(AgyState::Idle), pod.pod_repair_epoch());
+        assert!(!pod.wants_reconnect());
         pod.restore_agent_processing();
         assert!(pod.wants_reconnect());
         pod.apply_greeting(GreetingState {
             http_version: reqwest::Version::HTTP_2,
             claude: None,
+            agy: None,
             codex: Some(CodexState::Idle),
         });
         assert!(!pod.wants_reconnect());
@@ -1403,6 +1437,7 @@ mod tests {
                 GreetingState {
                     http_version: reqwest::Version::HTTP_2,
                     claude: None,
+                    agy: None,
                     codex: None,
                 },
                 epoch,
@@ -1442,6 +1477,7 @@ mod tests {
             GreetingState {
                 http_version: reqwest::Version::HTTP_11,
                 claude: None,
+                agy: None,
                 codex: None
             },
             epoch,

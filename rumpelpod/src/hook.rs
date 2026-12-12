@@ -16,7 +16,7 @@ use crate::cli::{PreCommitDescriptionCommand, ReferenceTransactionCommand};
 use crate::daemon;
 use crate::daemon::protocol::{Daemon, DaemonClient};
 use crate::pod::server::TOKEN_FILE;
-use crate::pod::types::NotifyClaudeStateRequest;
+use crate::pod::types::{AgyHook, NotifyClaudeStateRequest};
 use crate::CommandExt;
 
 // -- Claude Code hooks -------------------------------------------------------
@@ -37,18 +37,33 @@ pub fn claude_notify_state() -> Result<()> {
     let request: NotifyClaudeStateRequest =
         serde_json::from_reader(std::io::stdin().lock()).context("reading Claude hook input")?;
 
+    post_agent_state("claude", &request)
+}
+
+pub fn agy_notify_state() -> Result<()> {
+    // The global hook also runs for manually started CLIs outside our PTY.
+    let id = match std::env::var("RUMPELPOD_AGY_SESSION") {
+        Ok(value) => value.parse::<u64>()?,
+        Err(std::env::VarError::NotPresent) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let event: AgyHook = serde_json::from_reader(std::io::stdin().lock())?;
+    post_agent_state("agy", &(id, event))
+}
+
+fn post_agent_state(agent: &str, request: &impl serde::Serialize) -> Result<()> {
     let token = std::fs::read_to_string(TOKEN_FILE).context("reading pod server token")?;
     let port_path = std::path::Path::new(crate::port_file::SERVER_PORT_FILE);
     let port = crate::port_file::read_required(port_path).context("reading pod server port")?;
 
-    let url = format!("http://127.0.0.1:{port}/claude-state");
+    let url = format!("http://127.0.0.1:{port}/{agent}-state");
     let client = reqwest::blocking::Client::new();
     let response = client
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
         .json(&request)
         .send()
-        .context("posting claude state to pod server")?;
+        .with_context(|| format!("posting {agent} state to pod server"))?;
 
     if !response.status().is_success() {
         let status = response.status();

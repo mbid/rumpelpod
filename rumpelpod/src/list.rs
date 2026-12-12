@@ -11,7 +11,7 @@ use crate::cli::ListCommand;
 use crate::daemon;
 use crate::daemon::protocol::{Daemon, DaemonClient, PodListMode, PodStatus};
 use crate::git::get_repo_root;
-use crate::pod::types::{ClaudeState, CodexState};
+use crate::pod::types::{AgyState, ClaudeState, CodexState};
 
 fn claude_state_str(state: Option<ClaudeState>) -> &'static str {
     match state {
@@ -59,6 +59,7 @@ pub fn list(cmd: &ListCommand) -> Result<()> {
 
     let show_claude = pods.iter().any(|pod| pod.claude_state.is_some());
     let show_codex = pods.iter().any(|pod| pod.codex_state.is_some());
+    let show_agy = pods.iter().any(|pod| pod.agy_state.is_some());
     let show_host = pods.iter().any(|pod| pod.host != pods[0].host);
 
     let mut header: Vec<&str> = vec!["NAME"];
@@ -67,6 +68,9 @@ pub fn list(cmd: &ListCommand) -> Result<()> {
     }
     if show_codex {
         header.push("CODEX");
+    }
+    if show_agy {
+        header.push("AGY");
     }
     header.extend(["GIT", "STATUS", "CREATED"]);
     if show_host {
@@ -101,6 +105,14 @@ pub fn list(cmd: &ListCommand) -> Result<()> {
         }
         if show_codex {
             row.push(codex_state_str(pod.codex_state).to_string());
+        }
+        if show_agy {
+            let status = match pod.agy_state {
+                Some(AgyState::Processing) => "processing",
+                Some(AgyState::Idle) => "idle",
+                None => "",
+            };
+            row.push(status.to_string());
         }
         row.extend([repo_state.to_string(), status_str.to_string(), pod.created]);
         if show_host {

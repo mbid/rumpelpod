@@ -31,7 +31,7 @@ use crate::daemon::pod_connection::{
 };
 use crate::daemon::protocol::DaemonEvent;
 use crate::daemon::reconnect::ReconnectEvent;
-use crate::pod::types::{ClaudeState, CodexState};
+use crate::pod::types::{AgyState, ClaudeState, CodexState};
 
 // Successful handshakes can release capacity immediately. Failed or cancelled
 // attempts retain their slots briefly so fast failures cannot spin on the host.
@@ -239,6 +239,10 @@ impl Connections {
 
     pub fn codex_state(&self, repo_path: &Path, pod_name: &str) -> Option<CodexState> {
         self.inner.pods.codex_state(repo_path, pod_name)
+    }
+
+    pub fn agy_state(&self, repo_path: &Path, pod_name: &str) -> Option<AgyState> {
+        self.inner.pods.agy_state(repo_path, pod_name)
     }
 
     pub fn pod_status(&self, repo_path: &Path, pod_name: &str) -> Option<PodConnectionStatus> {
@@ -525,6 +529,17 @@ fn run_pod_event_loop(
                             Some("claude_state") => {
                                 if let Ok(cs) = serde_json::from_str::<Option<ClaudeState>>(data) {
                                     pod.set_claude_state_at_epoch(cs, connection_epoch);
+                                }
+                            }
+                            Some("agy_state") => {
+                                match serde_json::from_str::<Option<AgyState>>(data) {
+                                    Ok(state) => {
+                                        pod.set_agy_state_at_epoch(state, connection_epoch)
+                                    }
+                                    Err(error) => {
+                                        log::error!("invalid agy state for '{pod_name}': {error}");
+                                        break;
+                                    }
                                 }
                             }
                             Some("codex_state") => {

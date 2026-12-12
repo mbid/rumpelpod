@@ -53,6 +53,7 @@ pub fn recreate(cmd: &RecreateCommand) -> Result<()> {
         pi_cli_path,
         inject_system_prompt: json_config.inject_system_prompt,
         grok_cli_path,
+        install_agy: crate::which("agy").is_some(),
         description_file,
         local_env_vars,
         client_env,

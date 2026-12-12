@@ -659,6 +659,7 @@ impl DaemonServer {
                 last_commit_time: None,
                 claude_state: None,
                 codex_state: None,
+                agy_state: None,
             });
         }
         Ok(rows)

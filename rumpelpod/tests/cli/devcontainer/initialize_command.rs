@@ -308,6 +308,7 @@ fn daemon_serializes_concurrent_initialize_commands() {
                 codex_cli_path: None,
                 pi_cli_path: None,
                 grok_cli_path: None,
+                install_agy: false,
                 inject_system_prompt: false,
                 description_file: None,
                 local_env_vars: HashMap::new(),
