@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::fs;
 use std::io::{ErrorKind, Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::PermissionsExt;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -48,6 +51,12 @@ fn run_agy(repo: &TestRepo, daemon: &TestDaemon, args: &[&str], detach_at: Optio
     cmd.env("HOME", &daemon.home_path);
     cmd.env("PATH", &daemon.bin_dir);
     cmd.env("RUMPELPOD_DAEMON_SOCKET", &daemon.socket_path);
+    // Keep the developer's desktop keyring out of the test, even on macOS.
+    if daemon.bin_dir.join("secret-tool").is_file() {
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
+    } else {
+        cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+    }
     cmd.env(
         "RUMPELPOD_TEST_LLM_OFFLINE",
         std::env::var("RUMPELPOD_TEST_LLM_OFFLINE").unwrap_or_else(|_| "1".into()),
@@ -217,4 +226,98 @@ fn agy_recreate_before_sign_in() {
         .unwrap();
     let version = run_agy(&repo, &daemon, &["--version"], None);
     assert!(version.contains("1.5.30"), "{version}");
+}
+
+const TEST_LOGIN: &str = indoc! {r#"
+    {
+        "token": {
+            "access_token": "fake-access",
+            "refresh_token": "fake-refresh",
+            "token_type": "Bearer",
+            "expiry": "2099-12-01T00:00:00Z"
+        },
+        "auth_method": "consumer",
+        "id_token_email": "agy@example.test"
+    }
+"#};
+
+#[test]
+fn agy_imports_host_login_once() {
+    let (home, repo, _executor, daemon) = setup();
+    let dir = home.path().join(".gemini/antigravity-cli");
+    fs::create_dir_all(&dir).unwrap();
+    let token = dir.join("antigravity-oauth-token");
+    fs::write(&token, TEST_LOGIN).unwrap();
+    fs::write(dir.join("settings.json"), r#"{"modelProvider":"gemini"}"#).unwrap();
+
+    let version = run_agy(&repo, &daemon, &["--version"], None);
+    assert!(version.contains("1.5.30"), "{version}");
+    assert!(!version.contains("fake-refresh"));
+    pod_command(&repo, &daemon)
+        .args([
+            "exec",
+            "test",
+            "--",
+            "sh",
+            "-ec",
+            indoc! {r#"
+            cd "$HOME/.gemini/antigravity-cli"
+            test "$(stat -c %a antigravity-oauth-token)" = 600
+            test ! -f settings.json
+            sed -i 's/agy@example.test/pod@example.test/' antigravity-oauth-token
+        "#},
+        ])
+        .success()
+        .unwrap();
+
+    // A refresh in the pod takes precedence over a stale host login.
+    // The native logout command identifies the account without an API call.
+    fs::write(&token, "invalid credentials").unwrap();
+    let version = run_agy(&repo, &daemon, &["--version"], None);
+    assert!(version.contains("1.5.30"), "{version}");
+    let logout = run_agy(&repo, &daemon, &["logout"], None);
+    assert!(
+        logout.contains("Signed out of pod@example.test"),
+        "{logout}"
+    );
+    fs::write(&token, TEST_LOGIN).unwrap();
+    let version = run_agy(&repo, &daemon, &["--version"], None);
+    assert!(version.contains("1.5.30"), "{version}");
+    pod_command(&repo, &daemon)
+        .args([
+            "exec",
+            "test",
+            "--",
+            "sh",
+            "-ec",
+            r#"test ! -e "$HOME/.gemini/antigravity-cli/antigravity-oauth-token""#,
+        ])
+        .success()
+        .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agy_imports_secret_service_login() {
+    let (home, repo, _executor, daemon) = setup();
+    let tool = home.bin_dir().join("secret-tool");
+    fs::write(home.path().join("test-login"), TEST_LOGIN).unwrap();
+    fs::write(
+        &tool,
+        indoc! {r#"
+        #!/bin/sh
+        set -eu
+        test "$*" = "lookup service gemini username antigravity"
+        cat "$HOME/test-login"
+    "#},
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+    let version = run_agy(&repo, &daemon, &["--version"], None);
+    assert!(version.contains("1.5.30"), "{version}");
+    let logout = run_agy(&repo, &daemon, &["logout"], None);
+    assert!(
+        logout.contains("Signed out of agy@example.test"),
+        "{logout}"
+    );
 }

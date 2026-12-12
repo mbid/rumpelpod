@@ -1,16 +1,26 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use anyhow::Result;
+use std::io::ErrorKind;
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use serde_json::Value;
 
 use crate::cli::AgyCommand;
 use crate::daemon::{self, protocol::ClientContext};
 use crate::enter::{confirm_pod_creation, launch_pod_with_progress};
 use crate::git::get_repo_root;
 use crate::image::OutputLine;
+use crate::pod::PodClient;
 use crate::pty_attach::{self, AttachOutcome, PtyTransport, ReconnectConfig, WireParams};
 
 pub(crate) const CONTAINER_BIN: &str = "/opt/rumpelpod/bin/agy";
+
+pub(crate) const TOKEN_FILE: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
 
 pub fn agy(cmd: &AgyCommand) -> Result<()> {
     let repo_path = get_repo_root()?;
@@ -27,8 +37,29 @@ pub fn agy(cmd: &AgyCommand) -> Result<()> {
         },
     )?;
 
-    // Keep Google sign-in in the pod. A host API key may be for a
-    // different billing account than the user's Antigravity plan.
+    // Explicit sign-in and sign-out must also work with a locked host keyring.
+    let manages_login = match cmd.args.first().map(String::as_str) {
+        Some("login") => !cmd.args.iter().any(|arg| arg == "--status"),
+        Some("logout") => true,
+        _ => false,
+    };
+    if !manages_login {
+        let client = PodClient::new_with_timeout(
+            &pod.container_url,
+            &pod.container_token,
+            Duration::from_secs(30),
+        )?;
+        // Ask before opening a keyring. Reattaching to a shared pod should
+        // never request or transmit another user's credentials.
+        if !client.agy_credentials_initialized(None)? {
+            if let Some(credentials) = host_credentials()? {
+                client
+                    .agy_credentials_initialized(Some(&credentials))
+                    .context("uploading Antigravity credentials")?;
+            }
+        }
+    }
+
     let outcome = pty_attach::attach(
         PtyTransport::Tcp {
             url: pod.container_url,
@@ -50,4 +81,124 @@ pub fn agy(cmd: &AgyCommand) -> Result<()> {
         AttachOutcome::SessionEnded => {}
     }
     Ok(())
+}
+
+// Only copy the OAuth record. A Gemini API key or a host provider override
+// can change the billing account for model requests.
+fn host_credentials() -> Result<Option<Value>> {
+    let home = dirs::home_dir().context("could not determine home directory")?;
+    let data = match std::fs::read(home.join(TOKEN_FILE)) {
+        Ok(data) => data,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if std::env::var_os("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").is_some() {
+                return Ok(None);
+            }
+            let Some(data) = keyring_credentials()? else {
+                return Ok(None);
+            };
+            data
+        }
+        Err(error) => return Err(error).context("reading host Antigravity credentials"),
+    };
+    parse_credentials(&data).map(Some)
+}
+
+fn parse_credentials(data: &[u8]) -> Result<Value> {
+    // go-keyring wraps macOS passwords. Keep the entire native JSON record
+    // so agy can refresh expired access tokens and recover account metadata.
+    let data = data.trim_ascii();
+    let decoded;
+    let data = if let Some(encoded) = data.strip_prefix(b"go-keyring-base64:") {
+        decoded = STANDARD
+            .decode(encoded)
+            .context("decoding Antigravity credentials")?;
+        &decoded
+    } else if let Some(encoded) = data.strip_prefix(b"go-keyring-encoded:") {
+        decoded = hex::decode(encoded)
+            .map_err(|_| anyhow::anyhow!("invalid host Antigravity credentials"))?;
+        &decoded
+    } else {
+        data
+    };
+    let invalid = || anyhow::anyhow!("invalid host Antigravity credentials");
+    let value: Value = serde_json::from_slice(data).map_err(|_| invalid())?;
+    if value["auth_method"].as_str().is_none_or(str::is_empty)
+        || !["access_token", "refresh_token"]
+            .iter()
+            .any(|key| value["token"][*key].as_str().is_some_and(|s| !s.is_empty()))
+    {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+#[cfg(target_os = "macos")]
+fn keyring_credentials() -> Result<Option<Vec<u8>>> {
+    let output = Command::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-s",
+            "gemini",
+            "-a",
+            "antigravity",
+            "-w",
+        ])
+        .output()
+        .context("reading Antigravity credentials from Keychain")?;
+    match output.status.code() {
+        Some(0) => Ok(Some(output.stdout)),
+        Some(44) => Ok(None), // errSecItemNotFound
+        _ => Err(anyhow::anyhow!(
+            "could not read Antigravity credentials from Keychain"
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn keyring_credentials() -> Result<Option<Vec<u8>>> {
+    // Headless hosts often have neither a session bus nor libsecret tools.
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
+        && std::env::var_os("XDG_RUNTIME_DIR").is_none()
+    {
+        return Ok(None);
+    }
+    let output = match Command::new("secret-tool")
+        .args(["lookup", "service", "gemini", "username", "antigravity"])
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).context("reading Antigravity credentials from Secret Service")
+        }
+    };
+    match output.status.code() {
+        Some(0) => Ok(Some(output.stdout)),
+        Some(1) if output.stderr.is_empty() => Ok(None),
+        _ => Err(anyhow::anyhow!(
+            "could not read Antigravity credentials from Secret Service"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agy_decodes_keychain_record_without_losing_metadata() {
+        let record = serde_json::json!({
+            "auth_method": "consumer",
+            "token": {"refresh_token": "fake"},
+            "id_token_email": "agy@example.test"
+        });
+        let data = serde_json::to_vec(&record).unwrap();
+        let encoded = STANDARD.encode(&data);
+        let line = format!("go-keyring-base64:{encoded}\n");
+        assert_eq!(parse_credentials(line.as_bytes()).unwrap(), record);
+        let encoded = hex::encode(&data);
+        let line = format!("go-keyring-encoded:{encoded}\n");
+        assert_eq!(parse_credentials(line.as_bytes()).unwrap(), record);
+        assert!(parse_credentials(br#"{"token":null}"#).is_err());
+    }
 }

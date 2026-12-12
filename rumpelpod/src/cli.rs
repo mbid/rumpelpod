@@ -286,6 +286,8 @@ pub enum Command {
 
     /// Launch Google Antigravity CLI in a persistent pod session.
     ///
+    /// On first use, copy your host Antigravity sign-in into the pod if available.
+    /// Existing pod credentials are preserved. Linux keyring access uses secret-tool.
     /// Detach with Ctrl-a d to leave agy running. Run the same command to reattach.
     #[command(verbatim_doc_comment)]
     Agy(AgyCommand),

@@ -271,6 +271,7 @@ pub fn run_container_server(
         .route("/pi", any(super::pty::pi_session_handler))
         .route("/agy", any(super::agy::session_handler))
         .route("/agy-state", post(super::agy::state_handler))
+        .route("/agy/credentials", post(agy_credentials_handler))
         .route("/grok", any(super::pty::grok_session_handler))
         .route("/codex", any(super::codex::codex_ws_handler))
         .route("/codex/reauth", post(super::codex::reauth_handler));
@@ -660,6 +661,18 @@ fn err_json(e: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
             error: format!("{e:#}"),
         }),
     )
+}
+
+async fn agy_credentials_handler(
+    State(state): State<PodServerState>,
+    Json(credentials): Json<Option<serde_json::Value>>,
+) -> Result<Json<bool>, (StatusCode, Json<ErrorResponse>)> {
+    let home = server_home().map_err(err_json)?;
+    let initialized = state
+        .agy
+        .initialize_credentials(&home, credentials.as_ref())
+        .map_err(err_json)?;
+    ok_json(initialized)
 }
 
 async fn complete_creation_handler(

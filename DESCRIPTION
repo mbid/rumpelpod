@@ -1,7 +1,11 @@
 Run Google Antigravity in persistent pod terminals
 
-Keep Antigravity's native Google sign-in and agent loop inside the
-workspace so a user can disconnect without interrupting a turn. Pin
+Reuse the host's Antigravity sign-in on first launch so a headless pod
+can use a Google subscription without a separate browser login or API
+key. Leave subsequent refreshes and logout to the pod. Exclude
+credentials from forks so each pod starts with its own client login.
+
+Keep the agent running across disconnects in a pod terminal. Pin
 the Linux release and verify Google's checksums so creating a pod
 does not depend on a matching host installation. Keep the CLI across
 pod recreation even before the user signs in.

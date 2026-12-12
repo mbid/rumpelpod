@@ -168,6 +168,13 @@ impl PodClient {
     // Write-home-files
     // -------------------------------------------------------------------
 
+    pub(crate) fn agy_credentials_initialized(
+        &self,
+        credentials: Option<&serde_json::Value>,
+    ) -> Result<bool> {
+        block_on(self.post("/agy/credentials", &credentials))
+    }
+
     pub fn reauth_codex(&self, credentials: &serde_json::Value) -> Result<()> {
         block_on(self.post::<_, serde_json::Value>("/codex/reauth", credentials))?;
         Ok(())

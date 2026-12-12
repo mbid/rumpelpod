@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +16,8 @@ use tokio::sync::watch;
 use super::server::PodServerState;
 use super::types::{AgyEvent, AgyHook, AgyState};
 use crate::pty_session::{serve_ws_session_with_params, SessionSpec, SessionWatch};
+
+const CREDENTIALS_INITIALIZED: &str = ".rumpelpod-agy-credentials-initialized";
 
 struct Session {
     id: u64,
@@ -33,6 +36,39 @@ impl Activity {
             current: Arc::new(Mutex::new(None)),
             state: watch::Sender::new(None),
         }
+    }
+
+    // A null request only probes the pod. Never return a token to the
+    // client or replace a login established while the keyring was open.
+    pub fn initialize_credentials(
+        &self,
+        home: &Path,
+        credentials: Option<&serde_json::Value>,
+    ) -> Result<bool> {
+        let current = self.current.lock().unwrap();
+        let path = home.join(crate::agy::TOKEN_FILE);
+        if current.is_some()
+            || path.try_exists()?
+            || home.join(CREDENTIALS_INITIALIZED).try_exists()?
+        {
+            return Ok(true);
+        }
+        executable()?;
+        let Some(credentials) = credentials else {
+            return Ok(false);
+        };
+        let dir = path.parent().expect("Antigravity token has a parent");
+        fs::create_dir_all(dir)?;
+        // Publish a complete, owner-only file even if another client
+        // or agy itself is signing in at the same time.
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&mut file, credentials)?;
+        if let Err(error) = file.persist_noclobber(path) {
+            if error.error.kind() != ErrorKind::AlreadyExists {
+                return Err(error.into());
+            }
+        }
+        Ok(true)
     }
 
     fn started(self, id: u64, mut watch: SessionWatch) {
@@ -111,6 +147,16 @@ fn ensure_hooks(home: &Path) -> Result<()> {
     Ok(())
 }
 
+fn executable() -> Result<std::path::PathBuf> {
+    let bin = Path::new(crate::agy::CONTAINER_BIN);
+    if bin.try_exists()? {
+        return Ok(bin.to_owned());
+    }
+    crate::which("agy").context(
+        "Antigravity CLI is missing from this pod. Install agy in the pod or create a new pod with rumpel agy.",
+    )
+}
+
 pub(super) async fn session_handler(
     ws: WebSocketUpgrade,
     State(state): State<PodServerState>,
@@ -124,16 +170,20 @@ pub(super) async fn session_handler(
             false,
             |_| {},
             move |args| {
-                let bin = Path::new(crate::agy::CONTAINER_BIN);
-                let bin = if bin.try_exists()? {
-                    bin.to_owned()
-                } else {
-                    crate::which("agy").context(
-                        "Antigravity CLI is missing from this pod. Install agy in the pod or create a new pod with rumpel agy.",
-                    )?
-                };
-                ensure_hooks(&super::server::server_home()?)
+                let bin = executable()?;
+                let home = super::server::server_home()?;
+                ensure_hooks(&home)
                     .context("configuring Antigravity hooks in ~/.gemini/config/hooks.json")?;
+                // A logout (including /logout in the TUI) must survive
+                // reattachment and subsequent launches from other clients.
+                if home.join(crate::agy::TOKEN_FILE).try_exists()?
+                    || args.first().is_some_and(|a| a == "logout")
+                {
+                    let marker = home.join(CREDENTIALS_INITIALIZED);
+                    if !marker.try_exists()? {
+                        fs::File::create_new(marker)?;
+                    }
+                }
                 let mut cmd = vec![bin.to_string_lossy().into_owned()];
                 cmd.extend(args);
                 let id = rand::random::<u64>();
@@ -141,7 +191,10 @@ pub(super) async fn session_handler(
                     name: "agy".to_string(),
                     cmd,
                     workdir: Some(workdir.context("Antigravity workspace is not configured")?),
-                    env: vec![format!("RUMPELPOD_AGY_SESSION={id}")],
+                    env: vec![
+                        format!("RUMPELPOD_AGY_SESSION={id}"),
+                        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1".to_string(),
+                    ],
                     on_spawn: Some(Box::new(move |watch| state.agy.started(id, watch))),
                 }))
             },
