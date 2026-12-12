@@ -14,10 +14,15 @@ use axum::Json;
 use tokio::sync::watch;
 
 use super::server::PodServerState;
-use super::types::{AgyEvent, AgyHook, AgyState};
+use super::types::{AgyCredentials, AgyEvent, AgyHook, AgyState};
+use crate::agy::{TOKEN_FILE, UNIFIED_SESSION, UNIFIED_TOKEN};
 use crate::pty_session::{serve_ws_session_with_params, SessionSpec, SessionWatch};
 
 const CREDENTIALS_INITIALIZED: &str = ".rumpelpod-agy-credentials-initialized";
+
+fn has_login(home: &Path) -> Result<bool> {
+    Ok(home.join(TOKEN_FILE).try_exists()? || home.join(UNIFIED_TOKEN).try_exists()?)
+}
 
 struct Session {
     id: u64,
@@ -43,12 +48,11 @@ impl Activity {
     pub fn initialize_credentials(
         &self,
         home: &Path,
-        credentials: Option<&serde_json::Value>,
+        credentials: Option<&AgyCredentials>,
     ) -> Result<bool> {
         let current = self.current.lock().unwrap();
-        let path = home.join(crate::agy::TOKEN_FILE);
         if current.is_some()
-            || path.try_exists()?
+            || has_login(home)?
             || home.join(CREDENTIALS_INITIALIZED).try_exists()?
         {
             return Ok(true);
@@ -57,12 +61,24 @@ impl Activity {
         let Some(credentials) = credentials else {
             return Ok(false);
         };
+        let (path, record) = match credentials {
+            AgyCredentials::Legacy(record) => (home.join(TOKEN_FILE), record),
+            AgyCredentials::Unified(record) => (home.join(UNIFIED_TOKEN), record),
+        };
         let dir = path.parent().expect("Antigravity token has a parent");
         fs::create_dir_all(dir)?;
         // Publish a complete, owner-only file even if another client
         // or agy itself is signing in at the same time.
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(&mut file, credentials)?;
+        serde_json::to_writer(&mut file, record)?;
+        // Without this empty marker agy ignores the unified login. Create
+        // it before publishing the token so an interrupted copy can retry.
+        if matches!(credentials, AgyCredentials::Unified(_)) {
+            let marker = home.join(UNIFIED_SESSION);
+            if !marker.try_exists()? {
+                tempfile::NamedTempFile::new_in(dir)?.persist_noclobber(marker)?;
+            }
+        }
         if let Err(error) = file.persist_noclobber(path) {
             if error.error.kind() != ErrorKind::AlreadyExists {
                 return Err(error.into());
@@ -176,9 +192,7 @@ pub(super) async fn session_handler(
                     .context("configuring Antigravity hooks in ~/.gemini/config/hooks.json")?;
                 // A logout (including /logout in the TUI) must survive
                 // reattachment and subsequent launches from other clients.
-                if home.join(crate::agy::TOKEN_FILE).try_exists()?
-                    || args.first().is_some_and(|a| a == "logout")
-                {
+                if has_login(&home)? || args.first().is_some_and(|a| a == "logout") {
                     let marker = home.join(CREDENTIALS_INITIALIZED);
                     if !marker.try_exists()? {
                         fs::File::create_new(marker)?;

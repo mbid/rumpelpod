@@ -170,7 +170,7 @@ impl PodClient {
 
     pub(crate) fn agy_credentials_initialized(
         &self,
-        credentials: Option<&serde_json::Value>,
+        credentials: Option<&AgyCredentials>,
     ) -> Result<bool> {
         block_on(self.post("/agy/credentials", &credentials))
     }

@@ -665,7 +665,7 @@ fn err_json(e: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
 
 async fn agy_credentials_handler(
     State(state): State<PodServerState>,
-    Json(credentials): Json<Option<serde_json::Value>>,
+    Json(credentials): Json<Option<AgyCredentials>>,
 ) -> Result<Json<bool>, (StatusCode, Json<ErrorResponse>)> {
     let home = server_home().map_err(err_json)?;
     let initialized = state

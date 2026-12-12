@@ -300,6 +300,48 @@ fn agy_imports_host_login_once() {
         .unwrap();
 }
 
+#[test]
+fn agy_imports_the_active_unified_login() {
+    let (home, repo, _executor, daemon) = setup();
+    let dir = home.path().join(".gemini/antigravity-cli");
+    fs::create_dir_all(&dir).unwrap();
+    // A headless Google sign-in with agy 1.5.30 creates both the new
+    // credential and a zero-byte selector. Ignore any previous account.
+    fs::write(
+        dir.join("antigravity-oauth-token"),
+        TEST_LOGIN.replace("agy@", "old@"),
+    )
+    .unwrap();
+    fs::write(dir.join("antigravity-oauth-token-unified"), TEST_LOGIN).unwrap();
+    fs::write(dir.join("antigravity-oauth-token-unified-session"), b"").unwrap();
+    let version = run_agy(&repo, &daemon, &["--version"], None);
+    assert!(version.contains("1.5.30"), "{version}");
+    pod_command(&repo, &daemon)
+        .args([
+            "exec",
+            "test",
+            "--",
+            "sh",
+            "-ec",
+            indoc! {r#"
+            cd "$HOME/.gemini/antigravity-cli"
+            test "$(stat -c %a antigravity-oauth-token-unified)" = 600
+            test ! -e antigravity-oauth-token
+        "#},
+        ])
+        .success()
+        .unwrap();
+    let logout = run_agy(&repo, &daemon, &["logout"], None);
+    assert!(
+        logout.contains("Signed out of agy@example.test"),
+        "{logout}"
+    );
+    let version = run_agy(&repo, &daemon, &["--version"], None);
+    assert!(version.contains("1.5.30"), "{version}");
+    let logout = run_agy(&repo, &daemon, &["logout"], None);
+    assert!(logout.contains("Not currently signed in"), "{logout}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn agy_imports_secret_service_login() {

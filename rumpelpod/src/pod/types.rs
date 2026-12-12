@@ -163,6 +163,12 @@ pub struct WriteHomeFilesResponse {
     pub home: String,
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) enum AgyCredentials {
+    Legacy(serde_json::Value),
+    Unified(serde_json::Value),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgyState {

@@ -15,12 +15,15 @@ use crate::daemon::{self, protocol::ClientContext};
 use crate::enter::{confirm_pod_creation, launch_pod_with_progress};
 use crate::git::get_repo_root;
 use crate::image::OutputLine;
-use crate::pod::PodClient;
+use crate::pod::{AgyCredentials, PodClient};
 use crate::pty_attach::{self, AttachOutcome, PtyTransport, ReconnectConfig, WireParams};
 
 pub(crate) const CONTAINER_BIN: &str = "/opt/rumpelpod/bin/agy";
 
 pub(crate) const TOKEN_FILE: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
+pub(crate) const UNIFIED_TOKEN: &str = ".gemini/antigravity-cli/antigravity-oauth-token-unified";
+pub(crate) const UNIFIED_SESSION: &str =
+    ".gemini/antigravity-cli/antigravity-oauth-token-unified-session";
 
 pub fn agy(cmd: &AgyCommand) -> Result<()> {
     let repo_path = get_repo_root()?;
@@ -85,9 +88,16 @@ pub fn agy(cmd: &AgyCommand) -> Result<()> {
 
 // Only copy the OAuth record. A Gemini API key or a host provider override
 // can change the billing account for model requests.
-fn host_credentials() -> Result<Option<Value>> {
+fn host_credentials() -> Result<Option<AgyCredentials>> {
     let home = dirs::home_dir().context("could not determine home directory")?;
-    let data = match std::fs::read(home.join(TOKEN_FILE)) {
+    // agy selects the active account by the session marker. Both files
+    // can exist at once and may belong to different accounts.
+    let unified = home
+        .join(UNIFIED_SESSION)
+        .try_exists()
+        .context("checking host Antigravity sign-in")?;
+    let path = if unified { UNIFIED_TOKEN } else { TOKEN_FILE };
+    let data = match std::fs::read(home.join(path)) {
         Ok(data) => data,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             if std::env::var_os("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").is_some() {
@@ -100,7 +110,12 @@ fn host_credentials() -> Result<Option<Value>> {
         }
         Err(error) => return Err(error).context("reading host Antigravity credentials"),
     };
-    parse_credentials(&data).map(Some)
+    let record = parse_credentials(&data)?;
+    Ok(Some(if unified {
+        AgyCredentials::Unified(record)
+    } else {
+        AgyCredentials::Legacy(record)
+    }))
 }
 
 fn parse_credentials(data: &[u8]) -> Result<Value> {
