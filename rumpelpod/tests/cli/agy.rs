@@ -118,7 +118,7 @@ fn agy_smoke() {
 
 #[test]
 fn agy_reattaches_to_the_same_terminal() {
-    let (_home, repo, _executor, daemon) = setup();
+    let (home, repo, _executor, daemon) = setup();
     // The onboarding screen needs neither a Google sign-in nor a model call.
     let prompt = Some("Choose your color scheme");
     let first = run_agy(
@@ -128,6 +128,10 @@ fn agy_reattaches_to_the_same_terminal() {
         prompt,
     );
     assert!(first.contains("[detached from session]"), "{first}");
+    // A second client must not consult its own login for a live session.
+    let dir = home.path().join(".gemini/antigravity-cli");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("antigravity-oauth-token"), "invalid credentials").unwrap();
     // A replacement process would print its version and exit immediately.
     let second = run_agy(&repo, &daemon, &["--version"], prompt);
     assert!(second.contains("[detached from session]"), "{second}");
@@ -300,6 +304,8 @@ fn agy_imports_host_login_once() {
 #[test]
 fn agy_imports_secret_service_login() {
     let (home, repo, _executor, daemon) = setup();
+    // The managed CLI still needs the home used by the pod's credential writer.
+    write_test_devcontainer(&repo, "", r#", "remoteEnv": {"HOME": "/tmp/other-home"}"#);
     let tool = home.bin_dir().join("secret-tool");
     fs::write(home.path().join("test-login"), TEST_LOGIN).unwrap();
     fs::write(

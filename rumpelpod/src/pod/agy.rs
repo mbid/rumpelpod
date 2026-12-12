@@ -184,6 +184,9 @@ pub(super) async fn session_handler(
                         fs::File::create_new(marker)?;
                     }
                 }
+                // remoteEnv can redirect HOME away from the account that owns
+                // the token, activity hooks and conversation snapshots.
+                let home = home.display();
                 let mut cmd = vec![bin.to_string_lossy().into_owned()];
                 cmd.extend(args);
                 let id = rand::random::<u64>();
@@ -192,6 +195,7 @@ pub(super) async fn session_handler(
                     cmd,
                     workdir: Some(workdir.context("Antigravity workspace is not configured")?),
                     env: vec![
+                        format!("HOME={home}"),
                         format!("RUMPELPOD_AGY_SESSION={id}"),
                         "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1".to_string(),
                     ],

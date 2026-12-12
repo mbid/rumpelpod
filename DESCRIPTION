@@ -4,6 +4,7 @@ Reuse the host's Antigravity sign-in on first launch so a headless pod
 can use a Google subscription without a separate browser login or API
 key. Leave subsequent refreshes and logout to the pod. Exclude
 credentials from forks so each pod starts with its own client login.
+Use the pod account's home consistently for sign-in and activity hooks.
 
 Keep the agent running across disconnects in a pod terminal. Pin
 the Linux release and verify Google's checksums so creating a pod
