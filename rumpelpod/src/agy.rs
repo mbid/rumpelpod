@@ -3,6 +3,7 @@
 
 use std::io::ErrorKind;
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::time::Duration;
 
@@ -18,6 +19,9 @@ use crate::git::get_repo_root;
 use crate::image::OutputLine;
 use crate::pod::{AgyCredentials, PodClient};
 use crate::pty_attach::{self, AttachOutcome, PtyTransport, ReconnectConfig, WireParams};
+
+#[cfg(target_os = "linux")]
+mod secret_service;
 
 pub(crate) const CONTAINER_BIN: &str = "/opt/rumpelpod/bin/agy";
 
@@ -101,26 +105,50 @@ pub(crate) fn active_token(home: &Path) -> Result<&'static str> {
 // can change the billing account for model requests.
 fn host_credentials() -> Result<Option<AgyCredentials>> {
     let home = dirs::home_dir().context("could not determine home directory")?;
-    let path = active_token(&home).context("checking host Antigravity sign-in")?;
-    let data = match std::fs::read(home.join(path)) {
-        Ok(data) => data,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            if std::env::var_os("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").is_some() {
-                return Ok(None);
-            }
-            let Some(data) = keyring_credentials()? else {
-                return Ok(None);
-            };
-            data
+    #[cfg(target_os = "linux")]
+    if secret_service::use_keyring().context("checking host Antigravity sign-in")? {
+        // agy's desktop backend chooses the slot before trying either
+        // store. A stale file from another slot can be a different account.
+        let unified = home
+            .join(".gemini/antigravity-unified-session")
+            .try_exists()
+            .context("checking host Antigravity sign-in")?;
+        let (username, path) = if unified {
+            ("antigravity-unified", UNIFIED_TOKEN)
+        } else {
+            ("antigravity", TOKEN_FILE)
+        };
+        if let Some(data) = secret_service::lookup(username)? {
+            return credentials(path, &data).map(Some);
         }
-        Err(error) => return Err(error).context("reading host Antigravity credentials"),
-    };
-    let record = parse_credentials(&data)?;
-    Ok(Some(if path == UNIFIED_TOKEN {
-        AgyCredentials::Unified(record)
-    } else {
-        AgyCredentials::Legacy(record)
-    }))
+        return file_credentials(&home, path);
+    }
+    let path = active_token(&home).context("checking host Antigravity sign-in")?;
+    let login = file_credentials(&home, path)?;
+    #[cfg(target_os = "macos")]
+    if login.is_none() && std::env::var_os("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").is_none() {
+        if let Some(data) = keyring_credentials()? {
+            return credentials(path, &data).map(Some);
+        }
+    }
+    Ok(login)
+}
+
+fn file_credentials(home: &Path, path: &str) -> Result<Option<AgyCredentials>> {
+    match std::fs::read(home.join(path)) {
+        Ok(data) => credentials(path, &data).map(Some),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("reading host Antigravity credentials"),
+    }
+}
+
+fn credentials(path: &str, data: &[u8]) -> Result<AgyCredentials> {
+    let record = parse_credentials(data)?;
+    match path {
+        UNIFIED_TOKEN => Ok(AgyCredentials::Unified(record)),
+        TOKEN_FILE => Ok(AgyCredentials::Legacy(record)),
+        _ => unreachable!("unknown Antigravity token path"),
+    }
 }
 
 fn parse_credentials(data: &[u8]) -> Result<Value> {
@@ -170,33 +198,6 @@ fn keyring_credentials() -> Result<Option<Vec<u8>>> {
         Some(44) => Ok(None), // errSecItemNotFound
         _ => Err(anyhow::anyhow!(
             "could not read Antigravity credentials from Keychain"
-        )),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn keyring_credentials() -> Result<Option<Vec<u8>>> {
-    // Headless hosts often have neither a session bus nor libsecret tools.
-    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
-        && std::env::var_os("XDG_RUNTIME_DIR").is_none()
-    {
-        return Ok(None);
-    }
-    let output = match Command::new("secret-tool")
-        .args(["lookup", "service", "gemini", "username", "antigravity"])
-        .output()
-    {
-        Ok(output) => output,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).context("reading Antigravity credentials from Secret Service")
-        }
-    };
-    match output.status.code() {
-        Some(0) => Ok(Some(output.stdout)),
-        Some(1) if output.stderr.is_empty() => Ok(None),
-        _ => Err(anyhow::anyhow!(
-            "could not read Antigravity credentials from Secret Service"
         )),
     }
 }

@@ -3,8 +3,6 @@
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::PermissionsExt;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,6 +12,10 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use crate::common::{pod_command, write_test_devcontainer, TestDaemon, TestHome, TestRepo};
 use crate::executor::ExecutorResources;
 use rumpelpod::CommandExt;
+
+#[cfg(target_os = "linux")]
+#[path = "agy/secret_service.rs"]
+mod secret_service;
 
 fn setup() -> (TestHome, TestRepo, ExecutorResources, TestDaemon) {
     let repo = TestRepo::new();
@@ -37,6 +39,16 @@ fn setup() -> (TestHome, TestRepo, ExecutorResources, TestDaemon) {
 // Print mode still goes through rumpel's terminal attachment. Keep raw
 // output because a short-lived child's screen is cleared on exit.
 fn run_agy(repo: &TestRepo, daemon: &TestDaemon, args: &[&str], detach_at: Option<&str>) -> String {
+    run_agy_with_env(repo, daemon, args, detach_at, &[])
+}
+
+fn run_agy_with_env(
+    repo: &TestRepo,
+    daemon: &TestDaemon,
+    args: &[&str],
+    detach_at: Option<&str>,
+    env: &[(&str, &str)],
+) -> String {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 32,
@@ -52,10 +64,15 @@ fn run_agy(repo: &TestRepo, daemon: &TestDaemon, args: &[&str], detach_at: Optio
     cmd.env("PATH", &daemon.bin_dir);
     cmd.env("RUMPELPOD_DAEMON_SOCKET", &daemon.socket_path);
     // Keep the developer's desktop keyring out of the test, even on macOS.
-    if daemon.bin_dir.join("secret-tool").is_file() {
-        cmd.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
+    let bus = daemon.home_path.join("test-bus");
+    if bus.try_exists().unwrap() {
+        let path = bus.display();
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={path}"));
     } else {
         cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+    }
+    for (key, value) in env {
+        cmd.env(key, value);
     }
     cmd.env(
         "RUMPELPOD_TEST_LLM_OFFLINE",
@@ -358,32 +375,4 @@ fn agy_imports_the_active_unified_login() {
     assert!(version.contains("1.5.30"), "{version}");
     let logout = run_agy(&repo, &daemon, &["logout"], None);
     assert!(logout.contains("Not currently signed in"), "{logout}");
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn agy_imports_secret_service_login() {
-    let (home, repo, _executor, daemon) = setup();
-    // The managed CLI still needs the home used by the pod's credential writer.
-    write_test_devcontainer(&repo, "", r#", "remoteEnv": {"HOME": "/tmp/other-home"}"#);
-    let tool = home.bin_dir().join("secret-tool");
-    fs::write(home.path().join("test-login"), TEST_LOGIN).unwrap();
-    fs::write(
-        &tool,
-        indoc! {r#"
-        #!/bin/sh
-        set -eu
-        test "$*" = "lookup service gemini username antigravity"
-        cat "$HOME/test-login"
-    "#},
-    )
-    .unwrap();
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
-    let version = run_agy(&repo, &daemon, &["--version"], None);
-    assert!(version.contains("1.5.30"), "{version}");
-    let logout = run_agy(&repo, &daemon, &["logout"], None);
-    assert!(
-        logout.contains("Signed out of agy@example.test"),
-        "{logout}"
-    );
 }
