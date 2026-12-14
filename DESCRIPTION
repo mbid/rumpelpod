@@ -8,3 +8,6 @@ Follow agy 1.5.30's separate desktop and file selectors. Keep the
 selected account when falling back to a file and when translating the
 OAuth record into pod storage. Exercise both slots on a private D-Bus
 session and verify the imported account and logout with the real CLI.
+
+Do not fall back to a potentially stale login if the selected keyring
+entry is locked or ambiguous.

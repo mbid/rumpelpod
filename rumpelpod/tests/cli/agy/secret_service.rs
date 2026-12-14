@@ -19,7 +19,16 @@ use rumpelpod::CommandExt;
 const ITEM: &str = "/org/freedesktop/secrets/collection/login/1";
 const SESSION: &str = "/org/freedesktop/secrets/session/1";
 
-struct Service(&'static str);
+enum Entry {
+    Unlocked,
+    Locked,
+    Ambiguous,
+}
+
+struct Service {
+    username: &'static str,
+    entry: Entry,
+}
 
 #[zbus::interface(name = "org.freedesktop.Secret.Service")]
 impl Service {
@@ -29,12 +38,16 @@ impl Service {
     ) -> (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) {
         let expected = HashMap::from([
             ("service".to_owned(), "gemini".to_owned()),
-            ("username".to_owned(), self.0.to_owned()),
+            ("username".to_owned(), self.username.to_owned()),
         ]);
-        if attributes == expected {
-            (vec![ITEM.try_into().unwrap()], vec![])
-        } else {
-            (vec![], vec![])
+        if attributes != expected {
+            return (vec![], vec![]);
+        }
+        let item = ITEM.try_into().unwrap();
+        match self.entry {
+            Entry::Unlocked => (vec![item], vec![]),
+            Entry::Locked => (vec![], vec![item]),
+            Entry::Ambiguous => (vec![item, "/other".try_into().unwrap()], vec![]),
         }
     }
 
@@ -80,7 +93,7 @@ impl Drop for Bus {
 
 // Both the service and rumpel use the private address, even on a developer's
 // desktop. There is deliberately no secret-tool on the client's PATH.
-fn start(home: &TestHome, username: &'static str) -> (Bus, Runtime, Connection) {
+fn start(home: &TestHome, username: &'static str, entry: Entry) -> (Bus, Runtime, Connection) {
     let path = home.path().join("test-bus");
     let path = path.display();
     let mut bus = Bus(Command::new("dbus-daemon")
@@ -98,7 +111,7 @@ fn start(home: &TestHome, username: &'static str) -> (Bus, Runtime, Connection) 
         .unwrap()
         .name("org.freedesktop.secrets")
         .unwrap()
-        .serve_at("/org/freedesktop/secrets", Service(username))
+        .serve_at("/org/freedesktop/secrets", Service { username, entry })
         .unwrap()
         .serve_at(ITEM, Item)
         .unwrap();
@@ -111,7 +124,7 @@ fn agy_imports_secret_service_login() {
     let (home, repo, _executor, daemon) = setup();
     // The managed CLI still needs the home used by the pod's credential writer.
     write_test_devcontainer(&repo, "", r#", "remoteEnv": {"HOME": "/tmp/other-home"}"#);
-    let _service = start(&home, "antigravity");
+    let _service = start(&home, "antigravity", Entry::Unlocked);
     // A previous file-only login must not select the desktop account.
     let dir = home.path().join(".gemini/antigravity-cli");
     fs::create_dir_all(&dir).unwrap();
@@ -124,10 +137,11 @@ fn agy_imports_secret_service_login() {
             "exec",
             "test",
             "--",
-            "sh",
+            "bash",
             "-ec",
             indoc! {r#"
-            cd "$HOME/.gemini/antigravity-cli"
+            unset HOME
+            cd ~/.gemini/antigravity-cli
             test -f antigravity-oauth-token
             test ! -e antigravity-oauth-token-unified-session
             test ! -e antigravity-oauth-token-unified
@@ -145,7 +159,7 @@ fn agy_imports_secret_service_login() {
 #[test]
 fn agy_imports_unified_secret_service_login() {
     let (home, repo, _executor, daemon) = setup();
-    let _service = start(&home, "antigravity-unified");
+    let _service = start(&home, "antigravity-unified", Entry::Unlocked);
     fs::create_dir_all(home.path().join(".gemini")).unwrap();
     fs::write(home.path().join(".gemini/antigravity-unified-session"), b"").unwrap();
     let version = run_agy(&repo, &daemon, &["--version"], None);
@@ -186,7 +200,7 @@ fn agy_imports_unified_secret_service_login() {
 #[test]
 fn agy_missing_secret_service_login_only_tries_same_account_file() {
     let (home, repo, _executor, daemon) = setup();
-    let _service = start(&home, "antigravity");
+    let _service = start(&home, "antigravity", Entry::Unlocked);
     let dir = home.path().join(".gemini/antigravity-cli");
     fs::create_dir_all(&dir).unwrap();
     fs::write(home.path().join(".gemini/antigravity-unified-session"), b"").unwrap();
@@ -211,7 +225,7 @@ fn agy_file_mode_ignores_desktop_login() {
         ("SSH_TTY", "/dev/pts/1"),
     ] {
         let (home, repo, _executor, daemon) = setup();
-        let _service = start(&home, "antigravity");
+        let _service = start(&home, "antigravity", Entry::Unlocked);
         let dir = home.path().join(".gemini/antigravity-cli");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("antigravity-oauth-token-unified-session"), b"").unwrap();
@@ -226,5 +240,38 @@ fn agy_file_mode_ignores_desktop_login() {
             logout.contains("Signed out of file@example.test"),
             "{env:?}: {logout}"
         );
+    }
+}
+
+#[test]
+fn agy_rejects_locked_or_ambiguous_logins() {
+    for entry in [Entry::Locked, Entry::Ambiguous] {
+        let (home, repo, _executor, daemon) = setup();
+        let _service = start(&home, "antigravity", entry);
+        // Only a missing entry permits a file fallback. This stale file
+        // must never be imported in place of an inaccessible login.
+        let dir = home.path().join(".gemini/antigravity-cli");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("antigravity-oauth-token"), TEST_LOGIN).unwrap();
+        let path = home.path().join("test-bus");
+        let path = path.display();
+        let result = pod_command(&repo, &daemon)
+            .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={path}"))
+            .env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+            .env_remove("SSH_CONNECTION")
+            .env_remove("SSH_CLIENT")
+            .env_remove("SSH_TTY")
+            .args(["agy", "--create", "test", "--", "--version"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("could not read Antigravity credentials from Secret Service"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("fake-refresh"));
+        let logout = run_agy(&repo, &daemon, &["logout"], None);
+        assert!(logout.contains("Not currently signed in"), "{logout}");
     }
 }
