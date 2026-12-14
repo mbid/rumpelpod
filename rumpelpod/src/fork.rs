@@ -19,6 +19,25 @@ use crate::daemon::protocol::{
 };
 use crate::git::get_repo_root;
 use crate::image::OutputLine;
+use crate::pod::types::{AgyState, ClaudeState, CodexState};
+
+pub(crate) fn processing_agents(
+    claude: Option<ClaudeState>,
+    codex: Option<CodexState>,
+    agy: Option<AgyState>,
+) -> String {
+    let mut names = Vec::new();
+    if claude == Some(ClaudeState::Processing) {
+        names.push("claude");
+    }
+    if codex == Some(CodexState::Processing) {
+        names.push("codex");
+    }
+    if agy == Some(AgyState::Processing) {
+        names.push("agy");
+    }
+    names.join(" and ")
+}
 
 pub fn fork(cmd: &ForkCommand) -> Result<()> {
     let repo_root = get_repo_root()?;
@@ -71,7 +90,7 @@ pub fn fork(cmd: &ForkCommand) -> Result<()> {
     Ok(())
 }
 
-/// If the source's claude or codex is mid-turn, ask the user whether to
+/// If a source agent is mid-turn, ask the user whether to
 /// proceed.  Default is "no".  When stdin/stderr are not both TTYs,
 /// return false so the daemon errors out and the user has to opt in
 /// explicitly with --allow-processing.
@@ -79,15 +98,12 @@ fn confirm_processing_if_needed(
     pods: &[crate::daemon::protocol::PodInfo],
     source: &str,
 ) -> Result<bool> {
-    use crate::pod::types::{ClaudeState, CodexState};
-
     let pod = pods
         .iter()
         .find(|p| p.name == source)
         .with_context(|| format!("source pod '{source}' missing from list"))?;
-    let claude_processing = matches!(pod.claude_state, Some(ClaudeState::Processing));
-    let codex_processing = matches!(pod.codex_state, Some(CodexState::Processing));
-    if !claude_processing && !codex_processing {
+    let agents = processing_agents(pod.claude_state, pod.codex_state, pod.agy_state);
+    if agents.is_empty() {
         return Ok(true);
     }
 
@@ -97,12 +113,6 @@ fn confirm_processing_if_needed(
         return Ok(false);
     }
 
-    let agents = match (claude_processing, codex_processing) {
-        (true, true) => "claude and codex",
-        (true, false) => "claude",
-        (false, true) => "codex",
-        (false, false) => unreachable!(),
-    };
     eprint!(
         "source pod '{source}' is processing ({agents}). \
          Forking now may capture half-written session state. Proceed? [y/N] "

@@ -51,7 +51,7 @@ use protocol::{
 };
 
 use crate::pod::compatibility::Discovery;
-use crate::pod::types::{ClaudeState, CodexState, GitSetupParams};
+use crate::pod::types::{CodexState, GitSetupParams};
 use crate::pod::PodClient;
 
 /// Environment variable to override the daemon socket path for testing.
@@ -273,7 +273,7 @@ fn rewrite_upstream(
 /// Agents whose home-relative state is transferred between pods.
 /// Mirrors the registry in `pod::server::agent_paths`; kept here as a
 /// flat list because recreate / fork iterate over it.
-pub(crate) const AGENT_NAMES: &[&str] = &["claude", "codex", "grok", "pi"];
+pub(crate) const AGENT_NAMES: &[&str] = &["claude", "codex", "grok", "pi", "agy"];
 
 #[derive(Clone, Copy, Debug, Default)]
 struct CopiedAgentConfigs {
@@ -3942,6 +3942,7 @@ impl DaemonServer {
             codex_cli_path,
             pi_cli_path,
             grok_cli_path,
+            install_agy,
             inject_system_prompt,
             description_file,
             mut local_env_vars,
@@ -4381,6 +4382,7 @@ impl DaemonServer {
             codex_cli_path.as_deref(),
             pi_cli_path.as_deref(),
             grok_cli_path.as_deref(),
+            install_agy,
             docker_socket.as_deref(),
             inject_system_prompt,
             description_file.as_deref(),
@@ -5103,15 +5105,9 @@ impl DaemonServer {
         // happens client-side; the daemon only enforces the policy.
         let claude_state = self.connections.claude_state(&repo_path, &source);
         let codex_state = self.connections.codex_state(&repo_path, &source);
-        let claude_processing = matches!(claude_state, Some(ClaudeState::Processing));
-        let codex_processing = matches!(codex_state, Some(CodexState::Processing));
-        if (claude_processing || codex_processing) && !allow_processing {
-            let agents = match (claude_processing, codex_processing) {
-                (true, true) => "claude and codex",
-                (true, false) => "claude",
-                (false, true) => "codex",
-                (false, false) => unreachable!(),
-            };
+        let agy_state = self.connections.agy_state(&repo_path, &source);
+        let agents = crate::fork::processing_agents(claude_state, codex_state, agy_state);
+        if !agents.is_empty() && !allow_processing {
             return Err(anyhow::anyhow!(
                 "source pod '{source}' is processing ({agents}); \
                  pass --allow-processing to fork anyway"
@@ -5193,6 +5189,14 @@ impl DaemonServer {
                 .context("downloading pi state from source")?
             {
                 agent_buffers.push(("pi", buf));
+            }
+        }
+        if state.has_agy_state {
+            if let Some(buf) = snapshot_agent_files(&source_pod, "agy")
+                .await
+                .context("downloading agy state from source")?
+            {
+                agent_buffers.push(("agy", buf));
             }
         }
         if state.has_grok_state {
@@ -5395,6 +5399,9 @@ impl DaemonServer {
             snapshot.patch = (!patch.is_empty()).then_some(patch);
             for &agent in AGENT_NAMES {
                 if let Some(bytes) = snapshot_agent_files(&pod, agent).await? {
+                    if agent == "agy" {
+                        params.install_agy = true;
+                    }
                     snapshot.agents.push((agent, Arc::from(bytes)));
                 }
             }
@@ -6204,13 +6211,14 @@ impl Daemon for DaemonServer {
                 .map(|h| h.to_string())
                 .unwrap_or_else(|| pod.host.clone());
 
-            let (claude_state, codex_state) = if status == PodStatus::Running {
+            let (claude_state, codex_state, agy_state) = if status == PodStatus::Running {
                 (
                     self.connections.claude_state(&repo_path, &pod.name),
                     self.connections.codex_state(&repo_path, &pod.name),
+                    self.connections.agy_state(&repo_path, &pod.name),
                 )
             } else {
-                (None, None)
+                (None, None, None)
             };
 
             pods.push(PodInfo {
@@ -6223,6 +6231,7 @@ impl Daemon for DaemonServer {
                 last_commit_time: git_info.map(|g| g.last_commit_time),
                 claude_state,
                 codex_state,
+                agy_state,
             });
         }
 
@@ -6242,6 +6251,7 @@ impl Daemon for DaemonServer {
                         last_commit_time: None,
                         claude_state: None,
                         codex_state: None,
+                        agy_state: None,
                     });
                 }
             }
@@ -6266,6 +6276,7 @@ impl Daemon for DaemonServer {
                 last_commit_time: None,
                 claude_state: None,
                 codex_state: None,
+                agy_state: None,
             });
         }
         for candidate in discovered {
@@ -6776,7 +6787,7 @@ pub fn run_daemon() -> Result<()> {
     let llm_cache_proxy = std::env::var("RUMPELPOD_TEST_LLM_OFFLINE").ok().map(|_| {
         let cache_base_dir =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../llm-cache");
-        for subdir in ["claude-cli", "codex", "grok"] {
+        for subdir in ["claude-cli", "codex", "grok", "agy"] {
             let dir = cache_base_dir.join(subdir);
             std::fs::create_dir_all(dir.join("response")).expect("create llm-cache response dir");
             std::fs::create_dir_all(dir.join("request")).expect("create llm-cache request dir");

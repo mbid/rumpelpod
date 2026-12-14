@@ -65,6 +65,8 @@ pub struct StateResponse {
     pub has_pi_config: bool,
     /// Whether ~/.grok exists.
     pub has_grok_state: bool,
+    #[serde(default)]
+    pub has_agy_state: bool,
     /// Working tree has uncommitted changes.
     pub dirty: bool,
     pub remotes: Vec<GitRemote>,
@@ -161,7 +163,32 @@ pub struct WriteHomeFilesResponse {
     pub home: String,
 }
 
-// ---------------------------------------------------------------------------
+#[derive(Serialize, Deserialize)]
+pub(crate) enum AgyCredentials {
+    Legacy(serde_json::Value),
+    Unified(serde_json::Value),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyState {
+    Processing,
+    Idle,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyHook {
+    pub conversation_id: String,
+    pub hook_event_name: AgyEvent,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum AgyEvent {
+    PreInvocation,
+    Stop,
+}
+
 // ---------------------------------------------------------------------------
 // Claude Code session state
 // ---------------------------------------------------------------------------

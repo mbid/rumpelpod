@@ -625,6 +625,7 @@ pub fn launch_pod_via_daemon(repo: &TestRepo, daemon: &TestDaemon, pod_name: &st
             codex_cli_path: None,
             pi_cli_path: None,
             grok_cli_path: None,
+            install_agy: false,
             inject_system_prompt: load_json_config(repo.path())
                 .expect("load .rumpelpod.json")
                 .inject_system_prompt,

@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use indoc::{formatdoc, indoc};
 use nix::fcntl::{AtFlags, AT_FDCWD};
 use nix::unistd::{Gid, Uid};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use walkdir::WalkDir;
 
 use crate::async_command::AsyncCommandExt;
@@ -378,6 +378,7 @@ fn compute_prepared_tag(
     pi_info: Option<&LocalPiInfo>,
     codex_info: Option<&LocalCodexInfo>,
     grok_info: Option<&LocalGrokInfo>,
+    install_agy: bool,
     mount_targets: &[String],
     inject_system_prompt: bool,
     description_file: Option<&str>,
@@ -418,6 +419,11 @@ fn compute_prepared_tag(
         hasher.update(info.version.as_bytes());
     }
     hasher.update(b"\0");
+    if install_agy {
+        hasher.update(b"agy\0");
+        hasher.update(AGY_BUILD.as_bytes());
+        hasher.update(b"\0");
+    }
     for target in mount_targets {
         hasher.update(target.as_bytes());
         hasher.update(b"\0");
@@ -464,6 +470,7 @@ fn generate_dockerfile(
     pi_info: Option<&LocalPiInfo>,
     codex_info: Option<&LocalCodexInfo>,
     grok_info: Option<&LocalGrokInfo>,
+    install_agy: bool,
     mount_targets: &[String],
     inject_system_prompt: bool,
     description_file: Option<&str>,
@@ -504,6 +511,12 @@ fn generate_dockerfile(
         None => String::new(),
     };
 
+    let agy_flag = if install_agy {
+        " \\\n      --install-agy"
+    } else {
+        ""
+    };
+
     let mount_target_flags: String = mount_targets
         .iter()
         .map(|t| format!(" \\\n      --mount-target '{t}'"))
@@ -532,7 +545,7 @@ fn generate_dockerfile(
     // concatenating them keeps the generated RUN line one-flag-per-line.
     // Assembling them here keeps the template below readable.
     let prepare_image_flags = format!(
-        "{claude_flag}{pi_flag}{codex_flag}{grok_flag}\
+        "{claude_flag}{pi_flag}{codex_flag}{grok_flag}{agy_flag}\
          {mount_target_flags}{system_prompt_flag}{description_flag}{user_id_flags}"
     );
 
@@ -580,6 +593,7 @@ fn assemble_build_context(
     pi_info: Option<&LocalPiInfo>,
     codex_info: Option<&LocalCodexInfo>,
     grok_info: Option<&LocalGrokInfo>,
+    install_agy: bool,
     mount_targets: &[String],
     inject_system_prompt: bool,
     description_file: Option<&str>,
@@ -596,6 +610,7 @@ fn assemble_build_context(
         pi_info,
         codex_info,
         grok_info,
+        install_agy,
         mount_targets,
         inject_system_prompt,
         description_file,
@@ -798,6 +813,7 @@ pub async fn build_prepared_image_async(
     codex_cli_path: Option<&Path>,
     pi_cli_path: Option<&Path>,
     grok_cli_path: Option<&Path>,
+    install_agy: bool,
     docker_socket: Option<&Path>,
     inject_system_prompt: bool,
     description_file: Option<&str>,
@@ -876,6 +892,7 @@ pub async fn build_prepared_image_async(
         pi_info.as_ref(),
         codex_info.as_ref(),
         grok_info.as_ref(),
+        install_agy,
         mount_targets,
         inject_system_prompt,
         description_file,
@@ -923,6 +940,7 @@ pub async fn build_prepared_image_async(
         pi_info.as_ref(),
         codex_info.as_ref(),
         grok_info.as_ref(),
+        install_agy,
         mount_targets,
         inject_system_prompt,
         description_file,
@@ -1258,10 +1276,27 @@ pub fn run_prepare_image(cmd: &PrepareImageCommand) -> Result<()> {
         install_grok_cli(version)?;
     }
 
+    if cmd.install_agy {
+        install_agy_cli()?;
+    }
+
     if cmd.inject_system_prompt {
+        if cmd.install_agy || crate::which("agy").is_some() {
+            write_global_instructions(
+                &cmd.user,
+                ".gemini",
+                "GEMINI.md",
+                cmd.description_file.as_deref(),
+            )?;
+        }
         write_system_prompt(cmd.description_file.as_deref())?;
         if container_has_codex() {
-            write_codex_system_prompt(&cmd.user, cmd.description_file.as_deref())?;
+            write_global_instructions(
+                &cmd.user,
+                ".codex",
+                "AGENTS.md",
+                cmd.description_file.as_deref(),
+            )?;
         }
         if container_has_pi() {
             write_pi_system_prompt(&cmd.user, cmd.description_file.as_deref())?;
@@ -1356,20 +1391,20 @@ fn write_system_prompt(description_file: Option<&str>) -> Result<()> {
         .context("writing /etc/claude-code/CLAUDE.md")
 }
 
-/// Append the rumpelpod system prompt to the container user's
-/// `~/.codex/AGENTS.md`.  Codex loads this global instructions file for
-/// every session regardless of cwd; a repo-tree AGENTS.md would only be
-/// read inside the project root, and a filesystem-root `/AGENTS.md` is
-/// above the project root and never read.  Appends rather than
-/// overwrites so a base image's existing file is preserved.
-fn write_codex_system_prompt(user: &str, description_file: Option<&str>) -> Result<()> {
+/// Preserve any global instructions the base image already provides.
+fn write_global_instructions(
+    user: &str,
+    directory: &str,
+    filename: &str,
+    description_file: Option<&str>,
+) -> Result<()> {
     let pw = crate::switch_user::resolve_user(user)?;
-    let codex_dir = pw.dir.join(".codex");
-    fs::create_dir_all(&codex_dir).with_context(|| {
-        let d = codex_dir.display();
+    let dir = pw.dir.join(directory);
+    fs::create_dir_all(&dir).with_context(|| {
+        let d = dir.display();
         format!("creating {d}")
     })?;
-    let path = codex_dir.join("AGENTS.md");
+    let path = dir.join(filename);
 
     let mut file = fs::OpenOptions::new()
         .create(true)
@@ -1383,17 +1418,18 @@ fn write_codex_system_prompt(user: &str, description_file: Option<&str>) -> Resu
     // Separate from any existing content with a blank line.
     if path.metadata().is_ok_and(|m| m.len() > 0) {
         file.write_all(b"\n")
-            .context("writing AGENTS.md separator")?;
+            .with_context(|| format!("writing {filename} separator"))?;
     }
     file.write_all(prompt.as_bytes())
-        .context("writing rumpelpod prompt to AGENTS.md")?;
+        .with_context(|| format!("writing rumpelpod prompt to {filename}"))?;
     drop(file);
 
-    std::os::unix::fs::chown(&codex_dir, Some(pw.uid.as_raw()), Some(pw.gid.as_raw()))
-        .with_context(|| {
-            let d = codex_dir.display();
+    std::os::unix::fs::chown(&dir, Some(pw.uid.as_raw()), Some(pw.gid.as_raw())).with_context(
+        || {
+            let d = dir.display();
             format!("chowning {d}")
-        })?;
+        },
+    )?;
     std::os::unix::fs::chown(&path, Some(pw.uid.as_raw()), Some(pw.gid.as_raw())).with_context(
         || {
             let p = path.display();
@@ -1903,6 +1939,56 @@ fn install_node_standalone() -> Result<PathBuf> {
     Ok(bin_dir)
 }
 
+// Google release URLs include a build ID that agy --version omits. Pin
+// the build and its platform checksums together from the updater manifests.
+const AGY_BUILD: &str = "1.5.30-6546581994995712";
+
+fn install_agy_cli() -> Result<()> {
+    let arch = std::env::consts::ARCH;
+    let musl = Path::new(&format!("/lib/ld-musl-{arch}.so.1")).try_exists()?;
+    let (asset, sha512) = match (arch, musl) {
+        ("x86_64", false) => (
+            "linux-x64/cli_linux_x64.tar.gz",
+            "de52a594377781005cf96e28736e15f9e198abec6c473a366ada3c96072798d37a6327c8af4e6297e9bada5f3a1419c686588d85d09ac59a38335525d99dc868",
+        ),
+        ("x86_64", true) => (
+            "linux-x64-musl/cli_linux_x64_musl.tar.gz",
+            "a0e4dca2cfb9b745bc8ece3724529438ab9ec970b316c97d4765e0bee8d018425d466892d5e31e415615849143858a9cd0935ebfdfb4a295ccc9e8bd1562ba6c",
+        ),
+        ("aarch64", false) => (
+            "linux-arm/cli_linux_arm64.tar.gz",
+            "9d8cd240217558b6bfd78d1128f61972266e2da8461f1c0a099e211042847863c50bc9873232f3927b123901585faa8513375b614cd4318817452b41562f0e83",
+        ),
+        ("aarch64", true) => (
+            "linux-arm-musl/cli_linux_arm64_musl.tar.gz",
+            "5bd84a425bcf2a6c7491c741ba26cf2446f121912ee5bbb484cb45413a72d66da0461defe6f26798460ea9e02aae43fec8ed34e507a719eb594d5d95d3398c7b",
+        ),
+        _ => return Err(anyhow::anyhow!("unsupported Antigravity architecture '{arch}'")),
+    };
+    let url = format!(
+        "https://storage.googleapis.com/antigravity-public/antigravity-cli/{AGY_BUILD}/{asset}"
+    );
+    let data = download_cli_asset(&url, "Antigravity CLI")?;
+    if hex::encode(Sha512::digest(&data)) != sha512 {
+        return Err(anyhow::anyhow!("Antigravity checksum mismatch for {asset}"));
+    }
+
+    let decoder = flate2::read::GzDecoder::new(data.as_slice());
+    let mut archive = tar::Archive::new(decoder);
+    let mut entries = archive.entries()?;
+    let mut binary = entries.next().context("empty Antigravity release")??;
+    if binary.path()? != Path::new("antigravity") || !binary.header().entry_type().is_file() {
+        return Err(anyhow::anyhow!(
+            "unexpected Antigravity archive layout for {asset}"
+        ));
+    }
+    let bin = Path::new(crate::agy::CONTAINER_BIN);
+    fs::create_dir_all("/opt/rumpelpod/bin")?;
+    binary.unpack(bin).context("installing Antigravity CLI")?;
+    fs::set_permissions(bin, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
 /// Download and install the specified Grok CLI release for this architecture.
 ///
 /// Skips only when the requested version is already present. A different Grok
@@ -2025,6 +2111,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             &[],
             false,
             None,
@@ -2058,6 +2145,7 @@ mod tests {
                 None,
                 Some(codex_info),
                 None,
+                false,
                 &[],
                 false,
                 None,
@@ -2088,6 +2176,7 @@ mod tests {
                 None,
                 None,
                 Some(grok_info),
+                false,
                 &[],
                 false,
                 None,
@@ -2151,6 +2240,7 @@ mod tests {
             None,
             None,
             Some(&info),
+            false,
             &[],
             false,
             None,

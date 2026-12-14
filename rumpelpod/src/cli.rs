@@ -284,6 +284,14 @@ pub enum Command {
     #[command(verbatim_doc_comment)]
     Pi(PiCommand),
 
+    /// Launch Google Antigravity CLI in a persistent pod session.
+    ///
+    /// On first use, copy your host Antigravity sign-in into the pod if available.
+    /// Existing pod credentials are preserved. Linux keyring access uses secret-tool.
+    /// Detach with Ctrl-a d to leave agy running. Run the same command to reattach.
+    #[command(verbatim_doc_comment)]
+    Agy(AgyCommand),
+
     /// Launch the xAI Grok CLI inside a persistent session in a pod.
     ///
     /// On first run, copies your local Grok credentials (~/.grok) and
@@ -332,6 +340,9 @@ pub enum Command {
     /// Internal git hook handlers (invoked from git hooks inside containers)
     #[command(subcommand, hide = true)]
     GitHook(GitHookSubcommand),
+
+    #[command(hide = true)]
+    AgyHook,
 
     /// Internal Claude Code hook handlers
     #[command(subcommand, hide = true)]
@@ -761,6 +772,24 @@ pub struct PiCommand {
 }
 
 #[derive(Args)]
+pub struct AgyCommand {
+    /// Name for this pod instance
+    #[arg(value_parser = validate_pod_name, add = PodNameCompleter::candidates())]
+    pub name: String,
+
+    #[command(flatten)]
+    pub container_config: ContainerConfigArgs,
+
+    /// Create the pod without prompting if it doesn't exist
+    #[arg(long)]
+    pub create: bool,
+
+    /// Arguments forwarded to agy inside the pod
+    #[arg(last = true, value_name = "ARGS")]
+    pub args: Vec<String>,
+}
+
+#[derive(Args)]
 pub struct GrokCommand {
     /// Name for this pod instance (e.g., 'dev', 'test')
     #[arg(value_parser = validate_pod_name, add = PodNameCompleter::candidates())]
@@ -841,6 +870,9 @@ pub struct PrepareImageCommand {
     /// Grok CLI version to install (skip if not provided)
     #[arg(long)]
     pub grok_version: Option<String>,
+
+    #[arg(long, hide = true)]
+    pub install_agy: bool,
 
     /// Absolute path at which docker or k8s will later mount a volume,
     /// tmpfs, or bind source.  Pre-created and chowned to `--user` so

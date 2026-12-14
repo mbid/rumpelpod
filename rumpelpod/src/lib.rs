@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+mod agy;
 mod async_command;
 mod async_runtime;
 mod claude;
@@ -212,6 +213,7 @@ pub fn run() -> Result<u8> {
         Command::Pi(ref cmd) => {
             pi::pi(cmd)?;
         }
+        Command::Agy(ref cmd) => agy::agy(cmd)?,
         Command::Grok(ref cmd) => {
             grok::grok(cmd)?;
         }
@@ -246,6 +248,7 @@ pub fn run() -> Result<u8> {
                 hook::pre_commit_description(cmd)?;
             }
         },
+        Command::AgyHook => hook::agy_notify_state()?,
         Command::ClaudeHook(ref sub) => match sub {
             ClaudeHookSubcommand::PermissionRequest => {
                 hook::claude_permission_request()?;

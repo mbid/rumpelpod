@@ -28,6 +28,7 @@ use axum::{Json, Router};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder;
 use hyper_util::service::TowerToHyperService;
+use rusqlite::{backup::Backup, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
@@ -106,6 +107,7 @@ pub struct PodServerState {
     claude_sessions: std::sync::Arc<std::sync::Mutex<super::claude::ClaudeSessions>>,
     /// Current Codex session state, updated by the state monitor.
     pub codex_state: tokio::sync::watch::Sender<Option<super::types::CodexState>>,
+    pub(super) agy: super::agy::Activity,
     /// Whether the codex state monitor task has been spawned.
     pub codex_monitor_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Serializes recovery pushes triggered by gateway refreshes.
@@ -218,6 +220,7 @@ pub fn run_container_server(
         claude_state: claude_state_tx,
         claude_sessions: Default::default(),
         codex_state: codex_state_tx,
+        agy: super::agy::Activity::new(),
         codex_monitor_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         push_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         resolved_env: resolved_env.clone(),
@@ -266,6 +269,9 @@ pub fn run_container_server(
         .route("/codex-state", post(codex_state_handler))
         .route("/claude", any(super::pty::claude_session_handler))
         .route("/pi", any(super::pty::pi_session_handler))
+        .route("/agy", any(super::agy::session_handler))
+        .route("/agy-state", post(super::agy::state_handler))
+        .route("/agy/credentials", post(agy_credentials_handler))
         .route("/grok", any(super::pty::grok_session_handler))
         .route("/codex", any(super::codex::codex_ws_handler))
         .route("/codex/reauth", post(super::codex::reauth_handler));
@@ -657,6 +663,18 @@ fn err_json(e: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
     )
 }
 
+async fn agy_credentials_handler(
+    State(state): State<PodServerState>,
+    Json(credentials): Json<Option<AgyCredentials>>,
+) -> Result<Json<bool>, (StatusCode, Json<ErrorResponse>)> {
+    let home = server_home().map_err(err_json)?;
+    let initialized = state
+        .agy
+        .initialize_credentials(&home, credentials.as_ref())
+        .map_err(err_json)?;
+    ok_json(initialized)
+}
+
 async fn complete_creation_handler(
     State(state): State<PodServerState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
@@ -924,8 +942,6 @@ async fn events_handler(State(state): State<PodServerState>) -> Response {
     let mut setup_rx = state.setup_done.clone();
     let mut progress_rx = state.setup_progress.subscribe();
 
-    let tx_setup = tx.clone();
-    let state_for_task = state.clone();
     tokio::spawn(async move {
         // Setup may be silent for minutes. Heartbeats distinguish a live
         // lifecycle command from a broken transport during readiness polling.
@@ -946,12 +962,12 @@ async fn events_handler(State(state): State<PodServerState>) -> Response {
                 }
                 msg = progress_rx.recv() => {
                     let Ok(msg) = msg else { break };
-                    if tx_setup.send(sse_event("progress", &msg)).await.is_err() {
+                    if tx.send(sse_event("progress", &msg)).await.is_err() {
                         return;
                     }
                 }
                 _ = keepalive.tick() => {
-                    if tx_setup.send(sse_event("keepalive", "{}")).await.is_err() {
+                    if tx.send(sse_event("keepalive", "{}")).await.is_err() {
                         return;
                     }
                 }
@@ -959,65 +975,42 @@ async fn events_handler(State(state): State<PodServerState>) -> Response {
         }
 
         let lifecycle_error = {
-            let mut error = state_for_task.lifecycle_error.lock().unwrap();
-            match state_for_task.protocol {
+            let mut error = state.lifecycle_error.lock().unwrap();
+            match state.protocol {
                 // The released host treats the next greeting as a fresh attachment.
                 PodProtocol::Legacy => error.take(),
                 PodProtocol::MultiClient => error.clone(),
             }
         };
 
-        // Send state greeting.
-        let current_claude = *state_for_task.claude_state.borrow();
-        let current_codex = *state_for_task.codex_state.borrow();
+        // Snapshot each value through the same receiver that will forward
+        // changes. A turn starting during the greeting must not be missed
+        // or delivered before the daemon starts reading state changes.
+        let mut claude = state.claude_state.subscribe();
+        let mut codex = state.codex_state.subscribe();
+        let mut agy = state.agy.state.subscribe();
         let greeting_data = greeting_json(
-            current_claude,
-            current_codex,
+            *claude.borrow_and_update(),
+            *codex.borrow_and_update(),
+            *agy.borrow_and_update(),
             lifecycle_error,
-            state_for_task
+            state
                 .setup_failed
                 .load(std::sync::atomic::Ordering::Acquire),
         );
-        if tx_setup
-            .send(sse_event("state", &greeting_data))
-            .await
-            .is_err()
-        {
+        if tx.send(sse_event("state", &greeting_data)).await.is_err() {
             return;
         }
 
-        // Keepalives.
         loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            if tx_setup.send(sse_event("keepalive", "{}")).await.is_err() {
-                return;
-            }
-        }
-    });
-
-    // Forward claude state changes as SSE events.
-    let mut claude_rx = state.claude_state.subscribe();
-    {
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            while claude_rx.changed().await.is_ok() {
-                let val = *claude_rx.borrow_and_update();
-                let data =
-                    serde_json::to_string(&val).expect("Option<ClaudeState> is serializable");
-                if tx.send(sse_event("claude_state", &data)).await.is_err() {
-                    return;
-                }
-            }
-        });
-    }
-
-    // Forward codex state changes as SSE events.
-    let mut codex_rx = state.codex_state.subscribe();
-    tokio::spawn(async move {
-        while codex_rx.changed().await.is_ok() {
-            let val = *codex_rx.borrow_and_update();
-            let data = serde_json::to_string(&val).expect("Option<CodexState> is serializable");
-            if tx.send(sse_event("codex_state", &data)).await.is_err() {
+            let event = tokio::select! {
+                _ = tx.closed() => return,
+                Ok(()) = claude.changed() => agent_event("claude_state", *claude.borrow_and_update()),
+                Ok(()) = codex.changed() => agent_event("codex_state", *codex.borrow_and_update()),
+                Ok(()) = agy.changed() => agent_event("agy_state", *agy.borrow_and_update()),
+                _ = tokio::time::sleep(Duration::from_secs(30)) => sse_event("keepalive", "{}"),
+            };
+            if tx.send(event).await.is_err() {
                 return;
             }
         }
@@ -1032,16 +1025,21 @@ async fn events_handler(State(state): State<PodServerState>) -> Response {
         .expect("building response never fails")
 }
 
+fn agent_event(name: &str, state: impl Serialize) -> String {
+    let data = serde_json::to_string(&state).expect("agent state is serializable");
+    sse_event(name, &data)
+}
+
 fn greeting_json(
     claude_state: Option<super::types::ClaudeState>,
     codex_state: Option<super::types::CodexState>,
+    agy_state: Option<AgyState>,
     lifecycle_error: Option<String>,
     setup_failed: bool,
 ) -> String {
     let cs = serde_json::to_value(claude_state).expect("ClaudeState is serializable");
     let xs = serde_json::to_value(codex_state).expect("CodexState is serializable");
-    let mut obj =
-        serde_json::json!({ "claude_state": cs, "codex_state": xs, "setup_failed": setup_failed });
+    let mut obj = serde_json::json!({ "claude_state": cs, "codex_state": xs, "agy_state": agy_state, "setup_failed": setup_failed });
     if let Some(err) = lifecycle_error {
         obj["lifecycle_error"] = serde_json::Value::String(err);
     }
@@ -1411,6 +1409,7 @@ fn build_state_response(repo_path: &Path) -> Result<StateResponse> {
         has_pi_state,
         has_pi_config,
         has_grok_state,
+        has_agy_state: home.join(".gemini/antigravity-cli").try_exists()?,
         dirty,
     })
 }
@@ -1938,6 +1937,15 @@ fn agent_paths(agent: &str) -> Option<&'static [&'static str]> {
         "codex" => Some(&[".codex"]),
         "pi" => Some(&[".pi"]),
         "grok" => Some(&[".grok"]),
+        // Keep conversation state without cloning the machine identity,
+        // login, remote control registration or updater payloads.
+        "agy" => Some(&[
+            ".gemini/antigravity-cli/settings.json",
+            ".gemini/antigravity-cli/conversations",
+            ".gemini/antigravity-cli/conversation_summaries.db",
+            ".gemini/antigravity-cli/cache/last_conversations.json",
+            ".gemini/antigravity-cli/brain",
+        ]),
         _ => None,
     }
 }
@@ -1950,9 +1958,29 @@ pub(super) fn server_home() -> Result<PathBuf> {
     Ok(user.dir)
 }
 
+/// Copying live databases and WALs separately can race a checkpoint.
+pub(super) fn archive_database<W: std::io::Write>(
+    archive: &mut tar::Builder<W>,
+    home: &Path,
+    rel: &Path,
+    agent: &str,
+) -> Result<()> {
+    let snapshot =
+        tempfile::NamedTempFile::new().with_context(|| format!("staging {agent} database"))?;
+    let source = Connection::open_with_flags(home.join(rel), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("opening {agent} database for snapshot"))?;
+    let mut destination = Connection::open(snapshot.path())?;
+    Backup::new(&source, &mut destination)?
+        .run_to_completion(128, Duration::from_millis(10), None)
+        .with_context(|| format!("snapshotting {agent} database"))?;
+    drop(destination);
+    archive.append_path_with_name(snapshot.path(), rel)?;
+    Ok(())
+}
+
 /// GET /agent-files/<agent> -- stream a tar.gz of the agent's paths.
 ///
-/// Returns 404 if none of the registered paths exist.  Built with
+/// Returns 404 if there is nothing to restore. Built with
 /// `tar::Builder` on a pipe-thread and gzip-compressed, mirroring
 /// `cp::tar_local_path` so memory stays bounded for large home dirs.
 async fn agent_files_get_handler(
@@ -1970,14 +1998,18 @@ async fn agent_files_get_handler(
 
     let home = server_home().map_err(err_json)?;
 
-    // Filter to entries that exist; if none do, the agent has no
-    // state to transfer.
     let existing: Vec<&'static str> = paths
         .iter()
         .copied()
         .filter(|p| home.join(p).exists())
         .collect();
-    if existing.is_empty() {
+    // Even before sign-in there is a managed installation to restore.
+    // An empty tar distinguishes an unused CLI from an absent one.
+    let installed = agent == "agy"
+        && Path::new(crate::agy::CONTAINER_BIN)
+            .try_exists()
+            .map_err(|e| err_json(e.into()))?;
+    if existing.is_empty() && !installed {
         return Err((
             StatusCode::NOT_FOUND,
             Json(ErrorResponse {
@@ -1996,6 +2028,9 @@ async fn agent_files_get_handler(
             let full = home_for_thread.join(rel);
             let res = if agent == "codex" {
                 super::codex::archive_state(&mut archive, &home_for_thread, &state.pod_name)
+                    .map_err(std::io::Error::other)
+            } else if agent == "agy" {
+                super::agy::archive_path(&mut archive, &home_for_thread, Path::new(rel))
                     .map_err(std::io::Error::other)
             } else if full.is_dir() {
                 archive.append_dir_all(rel, &full)
@@ -2209,7 +2244,7 @@ fn agent_files_put_impl(
         "pi" => {}
         // Grok needs no post-extraction work: its notify-state hooks are
         // not wired up, so there is no settings file to rewrite.
-        "grok" => {}
+        "grok" | "agy" => {}
         // agent_paths() already validated the name; this is unreachable.
         _ => return Err(anyhow::anyhow!("unknown agent: {agent}")),
     }

@@ -343,6 +343,7 @@ pub fn launch_pod(
         pod_name,
         host_override,
         devcontainer_override,
+        false,
         |line| match line {
             OutputLine::Stdout(s) => println!("{s}"),
             OutputLine::Stderr(s) => eprintln!("{s}"),
@@ -354,6 +355,7 @@ pub(crate) fn launch_pod_with_progress(
     pod_name: &str,
     host_override: Option<Host>,
     devcontainer_override: Option<PathBuf>,
+    install_agy: bool,
     mut output: impl FnMut(OutputLine),
 ) -> Result<LaunchResult> {
     let t = Instant::now();
@@ -395,6 +397,7 @@ pub(crate) fn launch_pod_with_progress(
         pi_cli_path,
         inject_system_prompt: json_config.inject_system_prompt,
         grok_cli_path,
+        install_agy: install_agy || crate::which("agy").is_some(),
         description_file,
         local_env_vars,
         client_env,
