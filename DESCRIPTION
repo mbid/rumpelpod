@@ -1,0 +1,10 @@
+Import agy logins from Linux Secret Service
+
+A signed-in desktop can have only the unified keyring entry, with
+neither token files nor secret-tool installed. Use the user's session
+bus directly so a fresh pod can reuse that sign-in.
+
+Follow agy 1.5.30's separate desktop and file selectors. Keep the
+selected account when falling back to a file and when translating the
+OAuth record into pod storage. Exercise both slots on a private D-Bus
+session and verify the imported account and logout with the real CLI.
